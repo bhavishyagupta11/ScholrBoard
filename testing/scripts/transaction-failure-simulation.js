@@ -1,3 +1,4 @@
+import { validateIntegrationTestDatabaseUri } from '../../server/tests/helpers/testDatabaseGuard.js';
 /**
  * Simulates mid-transaction failures to verify rollback behavior.
  * Requires MongoDB replica set (Atlas or local rs0).
@@ -5,12 +6,10 @@
 import dns from 'dns';
 dns.setDefaultResultOrder('ipv4first');
 
-import dotenv from 'dotenv';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-dotenv.config({ path: path.join(__dirname, '../../server/.env') });
 
 // Use server's mongoose singleton so model imports share the same connection
 const { default: mongoose } = await import('../../server/node_modules/mongoose/index.js');
@@ -79,11 +78,12 @@ async function simulateActivityReviewRollback() {
 }
 
 async function main() {
+  validateIntegrationTestDatabaseUri(process.env.MONGODB_URI_TEST);
   await mongoose.connect(process.env.MONGODB_URI_TEST, { serverSelectionTimeoutMS: 60000, connectTimeoutMS: 60000 });
   const dbName = mongoose.connection.db.databaseName;
-  if (dbName !== 'scholrboard_test') {
+  if (dbName !== validateIntegrationTestDatabaseUri(process.env.MONGODB_URI_TEST)) {
     await mongoose.disconnect();
-    throw new Error('CRITICAL SAFETY ERROR: Execution is only allowed on the test database "scholrboard_test". Currently connected to: "' + dbName + '". Execution aborted!');
+    throw new Error('CRITICAL SAFETY ERROR: Execution is only allowed on the test selected disposable database. Currently connected to: "' + dbName + '". Execution aborted!');
   }
 
   console.log('MongoDB connected for transaction simulation.');

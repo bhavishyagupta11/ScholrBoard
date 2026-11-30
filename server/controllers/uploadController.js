@@ -4,11 +4,14 @@
 import fs from 'fs';
 import path from 'path';
 import mongoose from 'mongoose';
+import { findAsset, isWithdrawn } from '../services/documentAssets.js';
+import { mayReadDocument } from '../services/studentAccess.js';
 import Profile from '../models/Profile.js';
 import User from '../models/User.js';
 import ResumeAnalysis from '../models/ResumeAnalysis.js';
 import Application from '../models/Application.js';
 import Activity from '../models/Activity.js';
+import OdRequest from '../models/OdRequest.js';
 import { validateResumeFile } from '../middleware/upload.js';
 import { generateSignedCloudinaryUrl } from '../utils/cloudinaryHelper.js';
 import { documentBufferCache } from '../utils/documentBufferCache.js';
@@ -91,6 +94,7 @@ export const uploadResume = async (req, res) => {
     // the prior analysis and score if the new analysis fails or is cancelled.
     const analysis = await ResumeAnalysis.create({
       userId:         req.user._id,
+      providerAssetId: req.file.providerAssetId,
       fileUrl:        req.file.cloudinaryUrl,
       fileName:       req.file.originalname,
       fileSize:       req.file.size,
@@ -201,9 +205,7 @@ export const getResumeAnalysis = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Analysis not found' });
     }
 
-    const isOwner = analysis.userId && analysis.userId.toString() === req.user._id.toString();
-    const isPrivileged = ['admin', 'faculty'].includes(req.user.role);
-    if (!isOwner && !isPrivileged) {
+    if (!await mayReadDocument(req.user, analysis.userId)) {
       return res.status(403).json({ success: false, message: 'Forbidden: You are not authorized to access this resume analysis' });
     }
 
@@ -225,9 +227,7 @@ export const viewResumeFile = async (req, res) => {
     const application = await Application.findById(id);
     if (application) {
       const studentId = application.studentId || application.student || application.userId;
-      const isOwner = studentId && studentId.toString() === req.user._id.toString();
-      const isPrivileged = ['admin', 'faculty'].includes(req.user.role);
-      if (!isOwner && !isPrivileged) {
+      if (!await mayReadDocument(req.user, studentId)) {
         return res.status(403).send('Forbidden: You are not authorized to view this resume');
       }
       ownerUserId = studentId ? studentId.toString() : req.user._id.toString();
@@ -236,9 +236,7 @@ export const viewResumeFile = async (req, res) => {
       // Check ResumeAnalysis
       const analysis = await ResumeAnalysis.findById(id);
       if (analysis) {
-        const isOwner = analysis.userId && analysis.userId.toString() === req.user._id.toString();
-        const isPrivileged = ['admin', 'faculty'].includes(req.user.role);
-        if (!isOwner && !isPrivileged) {
+        if (!await mayReadDocument(req.user, analysis.userId)) {
           return res.status(403).send('Forbidden: You are not authorized to view this resume');
         }
         ownerUserId = analysis.userId ? analysis.userId.toString() : req.user._id.toString();
@@ -247,9 +245,7 @@ export const viewResumeFile = async (req, res) => {
         // Check Profile
         const profile = await Profile.findById(id);
         if (profile) {
-          const isOwner = profile.userId && profile.userId.toString() === req.user._id.toString();
-          const isPrivileged = ['admin', 'faculty'].includes(req.user.role);
-          if (!isOwner && !isPrivileged) {
+          if (!await mayReadDocument(req.user, profile.userId)) {
             return res.status(403).send('Forbidden: You are not authorized to view this resume');
           }
           ownerUserId = profile.userId ? profile.userId.toString() : req.user._id.toString();
@@ -288,9 +284,7 @@ export const viewCertificateFile = async (req, res) => {
       return res.status(404).send('Certificate not found');
     }
 
-    const isOwner = profile.userId && profile.userId.toString() === req.user._id.toString();
-    const isPrivileged = ['admin', 'faculty'].includes(req.user.role);
-    if (!isOwner && !isPrivileged) {
+    if (!await mayReadDocument(req.user, profile.userId)) {
       return res.status(403).send('Forbidden: You are not authorized to view this certificate');
     }
 
@@ -329,9 +323,7 @@ export const getSignedResumeUrl = async (req, res) => {
     const analysis = await ResumeAnalysis.findById(id);
 
     if (analysis) {
-      const isOwner = analysis.userId && analysis.userId.toString() === req.user._id.toString();
-      const isPrivileged = ['admin', 'faculty'].includes(req.user.role);
-      if (!isOwner && !isPrivileged) {
+      if (!await mayReadDocument(req.user, analysis.userId)) {
         return res.status(403).json({ success: false, message: 'Forbidden: You are not authorized to access this resume URL' });
       }
       canonicalUrl = analysis.fileUrl;
@@ -340,9 +332,7 @@ export const getSignedResumeUrl = async (req, res) => {
       const application = await Application.findById(id);
       if (application) {
         const studentId = application.studentId || application.student || application.userId;
-        const isOwner = studentId && studentId.toString() === req.user._id.toString();
-        const isPrivileged = ['admin', 'faculty'].includes(req.user.role);
-        if (!isOwner && !isPrivileged) {
+        if (!await mayReadDocument(req.user, studentId)) {
           return res.status(403).json({ success: false, message: 'Forbidden: You are not authorized to access this resume URL' });
         }
         canonicalUrl = application.resumeUrl;
@@ -350,9 +340,7 @@ export const getSignedResumeUrl = async (req, res) => {
         // Check Profile
         const profile = await Profile.findById(id);
         if (profile) {
-          const isOwner = profile.userId && profile.userId.toString() === req.user._id.toString();
-          const isPrivileged = ['admin', 'faculty'].includes(req.user.role);
-          if (!isOwner && !isPrivileged) {
+          if (!await mayReadDocument(req.user, profile.userId)) {
             return res.status(403).json({ success: false, message: 'Forbidden: You are not authorized to access this resume URL' });
           }
           canonicalUrl = profile.resumeUrl;
@@ -450,15 +438,14 @@ export const proxyPdf = async (req, res) => {
       }
     }
 
+    const withdrawn = mongoose.connection.readyState === 1 && ((await findAsset(rawUrl))?.withdrawn || await isWithdrawn(rawUrl));
     // 0.1 Cross-tenant authorization check for user-partitioned documents
     let resolvedOwnerId = null;
     const userMatch = rawUrl.match(/(?:scholrmind|uploads)\/(?:resumes|certificates|activity-proofs)\/([a-f0-9]{24})/i);
     if (userMatch) {
       const targetUserId = userMatch[1].toLowerCase();
       resolvedOwnerId = targetUserId;
-      const isOwner = targetUserId === req.user._id.toString().toLowerCase();
-      const isPrivileged = ['admin', 'faculty'].includes(req.user.role);
-      if (!isOwner && !isPrivileged) {
+      if (!await mayReadDocument(req.user, targetUserId)) {
         return res.status(403).send('Forbidden: You are not authorized to view another user\'s document');
       }
     }
@@ -466,7 +453,7 @@ export const proxyPdf = async (req, res) => {
     // 0.2 Record-level resolution in MongoDB (possession of URL != authorization)
     if (mongoose.connection?.readyState === 1) {
       try {
-        const [analysis, profile, certProfile, application, activity] = await Promise.all([
+        const [analysis, profile, certProfile, application, activity, od] = await Promise.all([
           ResumeAnalysis.findOne({ fileUrl: rawUrl }).select('userId').lean(),
           Profile.findOne({ resumeUrl: rawUrl }).select('userId').lean(),
           Profile.findOne({
@@ -478,22 +465,23 @@ export const proxyPdf = async (req, res) => {
             .select('userId')
             .lean(),
           Application.findOne({ resumeUrl: rawUrl }).select('studentId student userId').lean(),
-          Activity.findOne({ proofUrl: rawUrl }).select('userId').lean(),
+          Activity.findOne({ $or: [{ proofUrl: rawUrl }, { externalLink: rawUrl }] }).select('userId').lean(),
+          OdRequest.findOne({ proofUrl: rawUrl }).select('studentId').lean(),
         ]);
-        const record = analysis || profile || certProfile || application || activity;
+        const record = analysis || profile || certProfile || activity || od || (!withdrawn && application);
+        if (withdrawn && !record) return res.status(410).send('Document withdrawn. Retained application files require the application view.');
+        if (!record && !resolvedOwnerId) return res.status(403).send('Document owner could not be verified');
         if (record) {
           const ownerId = record.userId || record.studentId || record.student;
           if (ownerId) {
             resolvedOwnerId = ownerId.toString().toLowerCase();
           }
-          const isOwner = ownerId && ownerId.toString().toLowerCase() === req.user._id.toString().toLowerCase();
-          const isPrivileged = ['admin', 'faculty'].includes(req.user.role);
-          if (!isOwner && !isPrivileged) {
+          if (!await mayReadDocument(req.user, ownerId)) {
             return res.status(403).send('Forbidden: You are not authorized to view another user\'s document');
           }
         }
       } catch (dbLookupErr) {
-        console.warn('[proxyPdf] Record authorization lookup warning:', dbLookupErr.message);
+        return res.status(503).send('Document access could not be confirmed');
       }
     }
 

@@ -14,9 +14,10 @@ import {
   RefreshCw, X, User, Mail, GraduationCap, Briefcase, Star,
   ExternalLink,
 } from 'lucide-react';
-import { BASE_URL } from '../api/index.js';
+import { BASE_URL, apiRequest } from '../api/index.js';
 import uploadApi from '../api/upload.api.js';
 import aiApi from '../api/ai.api.js';
+import { useProfile } from '../contexts/ProfileContext.jsx';
 import { usePdfBlob } from '../hooks/usePdfBlob.js';
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -738,6 +739,7 @@ function HistoryItem({ analysis, isActive, onClick }) {
 
 // ─── Main page ────────────────────────────────────────────────────────────────
 export function ResumeAnalyzerPage() {
+  const { refreshProfile } = useProfile();
 
   // ── Upload state ────────────────────────────────────────────────────────────
   const [file,          setFile]          = useState(null);
@@ -753,6 +755,7 @@ export function ResumeAnalyzerPage() {
   const [activeAnalysis, setActiveAnalysis] = useState(null);
   const [processing,     setProcessing]     = useState(false);
   const [analysisError,  setAnalysisError]  = useState(null);
+  const [deletionStatus, setDeletionStatus] = useState('');
   const [loadingHistory, setLoadingHistory] = useState(true);
 
   const pollTimerRef = useRef(null);
@@ -943,8 +946,9 @@ export function ResumeAnalyzerPage() {
       setFile(null);
       if (fileInputRef.current) fileInputRef.current.value = '';
 
-      // Refresh history
+      // Refresh history and sync profile resumeUrl across SPA views
       await fetchAnalyses();
+      await refreshProfile?.();
 
       if (aid) {
         setActiveId(aid);
@@ -1137,15 +1141,80 @@ export function ResumeAnalyzerPage() {
           ) : (
             <div className="space-y-2">
               {analyses.map(a => (
-                <HistoryItem
-                  key={resolveId(a._id)}
-                  analysis={a}
-                  isActive={activeId === resolveId(a._id)}
-                  onClick={() => loadAnalysis(resolveId(a._id))}
-                />
+                <div key={resolveId(a._id)} className="flex flex-wrap items-center gap-2">
+                  <div className="flex-1 min-w-[220px]">
+                    <HistoryItem
+                      key={resolveId(a._id)}
+                      analysis={a}
+                      isActive={activeId === resolveId(a._id)}
+                      onClick={() => loadAnalysis(resolveId(a._id))}
+                    />
+                  </div>
+                  {!a.isCurrent && a.analysisStatus === 'completed' && (
+                    <button
+                      type="button"
+                      className="btn btn-outline"
+                      onClick={async () => {
+                        setAnalysisError(null);
+                        setDeletionStatus('');
+                        try {
+                          await apiRequest('/documents/resume/' + resolveId(a._id) + '/current', { method: 'PUT' });
+                          setDeletionStatus('Current résumé version updated.');
+                          await Promise.all([fetchAnalyses(), refreshProfile()]);
+                        } catch (e) {
+                          setAnalysisError(e.message || 'Failed to update current résumé version.');
+                        }
+                      }}
+                    >
+                      Make current
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-outline"
+                    onClick={async () => {
+                      if (!window.confirm('Remove this résumé version and request storage erasure?')) return;
+                      setAnalysisError(null);
+                      setDeletionStatus('');
+                      try {
+                        const result = await apiRequest('/documents/resume/' + resolveId(a._id), { method: 'DELETE' });
+                        if (activeIdRef.current === resolveId(a._id)) {
+                          clearInterval(pollTimerRef.current);
+                          activeIdRef.current = null;
+                          setActiveId(null);
+                          setActiveAnalysis(null);
+                          setProcessing(false);
+                        }
+                        setDeletionStatus(result.detail || 'Résumé version removed.');
+                        await Promise.all([fetchAnalyses(), refreshProfile()]);
+                      } catch (e) {
+                        setAnalysisError(e.message || 'Failed to remove résumé version.');
+                      }
+                    }}
+                  >
+                    Remove version
+                  </button>
+                </div>
               ))}
             </div>
           )}
+        </div>
+      )}
+
+      {deletionStatus && (
+        <p role="status" className="text-sm px-3 py-2 rounded-lg" style={{ background: 'rgba(16,185,129,0.12)', color: 'var(--success-color)' }}>
+          {deletionStatus}
+        </p>
+      )}
+
+      {!activeId && analysisError && (
+        <div
+          role="alert"
+          className="p-4 rounded-xl text-sm flex items-center gap-2"
+          style={{ background: 'rgba(239,68,68,0.1)', color: '#ef4444', border: '1px solid rgba(239,68,68,0.3)' }}
+        >
+          <AlertCircle size={18} className="shrink-0" />
+          <span>{analysisError}</span>
         </div>
       )}
 

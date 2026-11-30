@@ -428,38 +428,21 @@ test('MissingRequiredMilestoneEventIdError is thrown when milestoneEventId is ab
   }
 });
 
-test('testDatabaseGuard requires non-empty MONGODB_URI_TEST, enforces test database, and redacts credentials', async () => {
-  const { validateIntegrationTestDatabaseUri, sanitizeMongoUri } = await import('../helpers/testDatabaseGuard.js');
-
-  // Case 1: Missing or empty URI throws fatal error
-  const emptyInputs = [null, undefined, '', '   '];
-  for (const empty of emptyInputs) {
-    assert.throws(() => {
-      validateIntegrationTestDatabaseUri(empty);
-    }, {
-      message: /FATAL: MONGODB_URI_TEST environment variable is missing or empty/,
-    });
+test('database guard refuses unsafe targets without opening a connection or exposing input', async () => {
+  const { validateIntegrationTestDatabaseUri: validate } = await import('../helpers/testDatabaseGuard.js');
+  const run = 'test01234567';
+  const uri = 'mongodb://127.0.0.1:29173/scholrboard_e2e_' + run + '?replicaSet=qa_' + run + '&directConnection=true';
+  const env = { NODE_ENV: 'test', SCHOLR_TEST_RUN_ID: run, MONGODB_URI: uri, MONGODB_URI_TEST: uri };
+  assert.equal(validate(uri, env), 'scholrboard_e2e_' + run);
+  for (const candidate of [undefined, uri.replace('127.0.0.1', 'shared.example.org'), uri.replace('mongodb:', 'mongodb+srv:'),
+    uri.replace('scholrboard_e2e_' + run, 'scholrboard_test'), uri.replace('qa_' + run, 'rs0'),
+    uri.replace('true', 'false'), uri + '&authSource=admin', uri.replace('127.0.0.1', 'user:private-marker@remote.example.org')]) {
+    assert.throws(() => validate(candidate, { ...env, MONGODB_URI: candidate, MONGODB_URI_TEST: candidate }),
+      error => !error.message.includes('private-marker') && !error.message.includes('mongodb:'));
   }
-
-  // Case 2: Non-test database throws error without exposing credentials
-  const prodUri = 'mongodb+srv://admin_user:SuperSecretPassword123@cluster0.prod.mongodb.net/scholrboard_production?retryWrites=true';
-  assert.throws(() => {
-    validateIntegrationTestDatabaseUri(prodUri);
-  }, (err) => {
-    assert.match(err.message, /must explicitly contain "test"/);
-    assert.ok(!err.message.includes('SuperSecretPassword123'), 'Credentials must NEVER leak in error messages!');
-    assert.ok(err.message.includes('***:***'), 'Credentials must be redacted!');
-    return true;
-  });
-
-  // Case 3: Valid test database URI returns extracted test database name
-  const validTestUri = 'mongodb+srv://test_user:Pass456@cluster0.test.mongodb.net/scholrboard_test?retryWrites=true';
-  const dbName = validateIntegrationTestDatabaseUri(validTestUri);
-  assert.equal(dbName, 'scholrboard_test');
-
-  // Case 4: Sanitize helper redacts credentials
-  const sanitized = sanitizeMongoUri('mongodb://dbuser:mysecretpwd@localhost:27017/testdb');
-  assert.equal(sanitized, 'mongodb://***:***@localhost:27017/testdb');
+  for (const overrides of [{ SCHOLR_TEST_RUN_ID: '' }, { NODE_ENV: 'production' }, { MONGODB_URI: 'other' }]) {
+    assert.throws(() => validate(uri, { ...env, ...overrides }));
+  }
 });
 
 test('Failure-injection hook is strictly disabled when NODE_ENV is production', () => {

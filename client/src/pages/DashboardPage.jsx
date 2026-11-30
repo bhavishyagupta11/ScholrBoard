@@ -232,7 +232,7 @@ export function DashboardPage() {
         </div>
         <div className="grid md:grid-cols-3 gap-3 mt-6">
           {nextActions.map((action) => (
-            <Link key={action.title} to={action.to} className="group rounded-lg border p-4 transition-all hover:-translate-y-0.5" style={{ borderColor: 'var(--border-color)', background: 'var(--bg-medium)' }}>
+            <Link key={action.title} to={action.to} className="group rounded-lg border p-4 min-w-0 transition-all hover:-translate-y-0.5" style={{ borderColor: 'var(--border-color)', background: 'var(--bg-medium)' }}>
               <div className="flex items-start gap-3">
                 <div className="grid h-9 w-9 place-items-center rounded-lg flex-shrink-0" style={{ background: 'var(--accent-soft)', color: 'var(--primary-blue)' }}>{action.icon}</div>
                 <div>
@@ -659,7 +659,7 @@ export function DashboardPage() {
           { title: 'Coding Profiles', desc: 'See your coding stats across platforms', to: '/student/coding', icon: <Code2 size={18} />, enabled: !track || (track.enableCodingModule && track.enableDeveloperScore) },
           { title: 'Resume Analyzer', desc: 'Upload and analyze your resume with AI', to: '/student/resume-analyzer', icon: <UploadCloud size={18} /> },
         ].filter(item => item.enabled !== false).map((c) => (
-          <Link key={c.title} to={c.to} className="card p-4 flex items-start gap-3 hover:opacity-90">
+          <Link key={c.title} to={c.to} className="card p-4 flex items-start gap-3 min-w-0 hover:opacity-90">
             <div className="grid h-9 w-9 place-items-center rounded-lg flex-shrink-0" style={{ background: 'var(--accent-soft)', color: 'var(--primary-blue)' }}>{c.icon}</div>
             <div>
               <div className="font-semibold text-sm">{c.title}</div>

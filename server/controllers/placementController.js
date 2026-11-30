@@ -2,8 +2,26 @@
  * placementController.js — Job and internship posting management
  */
 import Placement from '../models/Placement.js';
-import Notification from '../models/Notification.js';
-import User from '../models/User.js';
+import Profile from '../models/Profile.js';
+import '../models/User.js'; // Registers the model used by postedBy population.
+import { isVerified } from '../services/academicPolicy.js';
+
+async function eligiblePostings(user) {
+  const profile = await Profile.findOne({ userId: user._id }).select('gpa gpaScale academicVerification').lean();
+  const gpa = profile?.gpaScale === 10 && isVerified(profile, 'gpa') && isVerified(profile, 'gpaScale') ? profile.gpa : 0;
+  const departments = [{ eligibleDepartments: { $size: 0 } }, { eligibleDepartments: null }];
+  if (user.department) departments.push({ eligibleDepartments: user.department });
+  return {
+    isActive: true,
+    deadline: { $gte: new Date() },
+    $and: [
+      { $or: departments },
+      { $or: [{ minGPA: null }, { minGPA: { $lte: gpa } }] },
+      { $or: [{ minSemester: null }, { minSemester: { $lte: user.semester ?? 1 } }] },
+      { $or: [{ maxSemester: null }, { maxSemester: { $gte: user.semester ?? 8 } }] },
+    ],
+  };
+}
 
 // ─── ADMIN: Create a placement ────────────────────────────────────────────────
 export const createPlacement = async (req, res) => {
@@ -30,21 +48,7 @@ export const getMyPlacements = async (req, res) => {
   try {
     const { jobType, page = 1, limit = 10 } = req.query;
 
-    // Build query matching the student's profile
-    const query = {
-      isActive: true,
-      deadline: { $gte: new Date() },   // only future deadlines
-      $or: [
-        { eligibleDepartments: { $size: 0 } },          // no restriction = all departments
-        { eligibleDepartments: req.user.department },    // or matches student's dept
-      ],
-    };
-
-    if (req.user.semester) {
-      query.minSemester = { $lte: req.user.semester };
-      query.maxSemester = { $gte: req.user.semester };
-    }
-
+    const query = await eligiblePostings(req.user);
     if (jobType) query.jobType = jobType;
 
     const skip = (Number(page) - 1) * Number(limit);
@@ -72,6 +76,18 @@ export const getMyPlacements = async (req, res) => {
 // ─── STUDENT: Apply to a placement ───────────────────────────────────────────
 export const applyToPlacement = async (req, res) => {
   try {
+    const filter = await eligiblePostings(req.user);
+    const result = await Placement.updateOne({
+      ...filter,
+      _id: req.params.id,
+      'applicants.userId': { $ne: req.user._id },
+      $expr: { $or: [
+        { $eq: [{ $ifNull: ['$maxApplicants', null] }, null] },
+        { $lt: [{ $size: { $ifNull: ['$applicants', []] } }, '$maxApplicants'] },
+      ] },
+    }, { $push: { applicants: { userId: req.user._id } } });
+    if (result.modifiedCount) return res.json({ success: true, message: 'Application submitted successfully' });
+
     const placement = await Placement.findById(req.params.id);
     if (!placement || !placement.isActive) {
       return res.status(404).json({ success: false, message: 'Placement not found or no longer active' });
@@ -88,10 +104,10 @@ export const applyToPlacement = async (req, res) => {
       return res.status(409).json({ success: false, message: 'You have already applied for this placement' });
     }
 
-    placement.applicants.push({ userId: req.user._id });
-    await placement.save();
-
-    return res.json({ success: true, message: 'Application submitted successfully' });
+    if (placement.maxApplicants != null && placement.applicants.length >= placement.maxApplicants) {
+      return res.status(409).json({ success: false, message: 'This placement has reached its application limit' });
+    }
+    return res.status(400).json({ success: false, message: 'You do not meet this placement’s eligibility criteria' });
   } catch (error) {
     console.error('applyToPlacement error:', error);
     return res.status(500).json({ success: false, message: 'Failed to submit application' });

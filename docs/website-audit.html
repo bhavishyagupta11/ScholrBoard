@@ -1,0 +1,1002 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ScholrBoard functional audit</title>
+<style>html{color:#172438;font:16px/1.5 system-ui}body{max-width:1500px;margin:2rem auto;padding:0 1.3rem}h1,h2{line-height:1.2}h2{margin-top:2rem}table{border-collapse:collapse;width:100%;font-size:.9rem}th,td{vertical-align:top;text-align:left;padding:.6rem;border:1px solid #adb9c5}th{background:#e7eef6}tr:nth-child(even){background:#f5f8fa}td:nth-child(4){font-weight:700}.FAIL{color:#941f1c}.FIXED,.PASS{color:#175934}.BLOCKED{color:#815502}summary{cursor:pointer;font-weight:650}.inventory td{white-space:pre-line}.wide{overflow-x:auto}.wide table{min-width:950px}li{margin:.25rem 0}code{overflow-wrap:anywhere}@media print{body{max-width:none;padding:0;font-size:10pt}.wide{overflow:visible}.wide table{min-width:0}thead{display:table-header-group}tr{break-inside:avoid}table{font-size:8pt}}</style>
+<main>
+<h1>ScholrBoard functional audit</h1>
+<aside><h2>Release follow-up · 30 November 2026 (V14 Stabilization)</h2>
+<p><strong>Production approval is blocked on external prerequisites (`release/v14-stabilization` ready; `main` untouched).</strong> After reconciling V13 analytics/filter fixes, AI Coach multi-model failover &amp; chat state hardening, `AuthContext` logout/cache race fixes, Admin universal `AcademicReview`/`DocumentReview` panels, `ResumeAnalyzerPage` refresh/error guards, `Activity`/`OD` 4xx status preservation, legacy certificate URL matching, GPA scale UI parity, paused document erasure state, sensitive-file regex scanning, responsive grid overflow (`320px–1440px`), and Windows loopback replica-set test runners (`with-disposable-replica.mjs`), local post-edit verification passed: <strong>0</strong> working-tree sensitive findings, client lint (`0` errors, `9` pre-existing hook warnings) &amp; build (`2717` modules), <strong>274/274</strong> server unit tests, <strong>114/116</strong> server integration tests (2 skipped: live GitHub `Integration 3.7` unverified without `GITHUB_TOKEN`; live LeetCode proxy `Integration 4.9` HTTP 429), and <strong>93/93</strong> Playwright Chromium E2E tests across all 17 specs (`--retries=0`). Staging execution, Render/Vercel/Atlas console verification, historical Git cleanup, and external provider gates remain open. See the <a href="release-readiness.md">release readiness and incident record</a> for full details.</p></aside>
+<p>25–27 November 2026 · Student, faculty, coordinator and admin portals</p>
+<h2>Release assessment</h2>
+<p>The local workflows for academic updates, approvals, ticket replies, placements, scores and documents completed across roles. The hosted student portal returned HTTP 500 on a PDF extraction request on 25 November. Its deployed cause and release status remain unverified. Production sign-off remains open.</p>
+<h2>Results</h2>
+<p>66 feature and environment checks in the matrix. 54 reached an observed functional outcome. Fixed items passed their stated retest. Blocked and absent features are excluded from the tested total.</p>
+<ul>
+<li>
+<strong>PASS</strong> 35</li>
+<li>
+<strong>FIXED</strong> 18</li>
+<li>
+<strong>FAIL</strong> 1</li>
+<li>
+<strong>BLOCKED</strong> 5</li>
+<li>
+<strong>NOT IMPLEMENTED</strong> 7</li>
+</ul>
+<p>Final verification on 27 November used restarted services and the rebuilt frontend. Chromium passed 22 of 22 (zero failures, retries or skips). The backend discovered 362 tests, passed 361 and skipped one authenticated GitHub smoke test. The alternate-scale check included the real profile form and both matching APIs. An earlier browser run had one timeout obtaining Gemini extraction during provider throttling. The final extraction check passed. Conditional provider checks varied between runs.</p>
+<p>Across the local role journeys, 35 page and role combinations rendered (14 student, 6 faculty, 9 admin, 6 coordinator). Forty authorized API reads returned 200. These counts measure navigation and reads. A workflow receives a pass only for the behavior described in its row.</p>
+<h2>Environment and data</h2>
+<p>The hosted QA student registered through the student tab. The public frontend returned HTTP 200 again on 27 November. A fresh sign-in with the same protected bgupta credential also retrieved its student profile. Local verification used the built React frontend, Express API, MongoDB replica set and synthetic accounts. Real Cloudinary and Gemini requests used synthetic documents. Controlled provider failures and scoring fixtures ran separately.</p>
+<p>The live QA account and approved support ticket remain. The on-duty form required an assigned faculty member. Academic values and the test portfolio URL were restored in the explicitly checked local workflows. No complete before/after snapshot exists for the hosted QA account. Synthetic external document assets may remain in Cloudinary.</p>
+<p>During a 27 November browser setup attempt, the test reset helper loaded the configured remote scholrboard_test database and reported clearing 15 test collections. The helper enforced the test database name. The logs provide no prior document counts, and restoration of that test data could not be verified. The final browser and backend runs used explicitly pinned, separate loopback databases.</p>
+<h2>Functional results</h2>
+<div class="wide">
+<table>
+<thead>
+<tr>
+<th scope="col">Module</th>
+<th scope="col">Feature</th>
+<th scope="col">Test performed</th>
+<th scope="col">Result</th>
+<th scope="col">Issue identified</th>
+<th scope="col">Fix applied</th>
+<th scope="col">Retest result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Account</td>
+<td>Student registration and session</td>
+<td>Registered bgupta through the hosted student tab with synthetic details. Signed out, signed in again and retrieved the same profile.</td>
+<td class="PASS">PASS</td>
+<td>—</td>
+<td>—</td>
+<td>A fresh hosted sign-in and authenticated own-profile read passed again on 27 November.</td>
+</tr>
+<tr>
+<td>Account</td>
+<td>Slow sign-in</td>
+<td>Delayed the local browser login request by 27 seconds, then allowed the real authentication request to finish.</td>
+<td class="FIXED">FIXED</td>
+<td>The old client timed out at 25 seconds during slow hosted sign-ins.</td>
+<td>Gave sign-in a 65-second request timeout and preserved upstream cancellation.</td>
+<td>The browser reached the dashboard. Hosted latency remains variable.</td>
+</tr>
+<tr>
+<td>Account</td>
+<td>Session after permission errors</td>
+<td>Returned a controlled 403 to an authenticated browser request and continued navigation.</td>
+<td class="FIXED">FIXED</td>
+<td>The client cleared valid credentials after a forbidden response.</td>
+<td>Clear expired or invalid credentials on 401 and preserve the session on 403.</td>
+<td>The signed-in browser remained usable.</td>
+</tr>
+<tr>
+<td>Account</td>
+<td>Expiry and anonymous access</td>
+<td>Made an anonymous protected request. Also signed in with a short-lived local session and repeated a read after expiration.</td>
+<td class="PASS">PASS</td>
+<td>—</td>
+<td>—</td>
+<td>Authenticated read succeeded before expiry. Expired and anonymous requests returned 401.</td>
+</tr>
+<tr>
+<td>Account</td>
+<td>Password reset email delivery</td>
+<td>Reviewed the reset workflow and the synthetic account's mailbox availability.</td>
+<td class="BLOCKED">BLOCKED</td>
+<td>The disposable account has no accessible inbox.</td>
+<td>—</td>
+<td>Delivery and the reset-link round trip remain unverified.</td>
+</tr>
+<tr>
+<td>Dashboard</td>
+<td>Log study time</td>
+<td>Added a short session through the browser. Reloaded the dashboard and compared the weekly minutes.</td>
+<td class="FIXED">FIXED</td>
+<td>Start Learning opened Coding and short sessions could display as zero hours.</td>
+<td>Connected the dashboard form to learning progress and rendered minutes.</td>
+<td>A three-minute session increased the weekly total by exactly three after reload.</td>
+</tr>
+<tr>
+<td>Dashboard</td>
+<td>Current study streak</td>
+<td>Compared the dashboard and daily progress after recording one minute in an isolated account.</td>
+<td class="FIXED">FIXED</td>
+<td>The dashboard served a stale monthly streak after today's session.</td>
+<td>Derived the streak from retained UTC daily records.</td>
+<td>Both endpoints returned one day. The dashboard also reported a longest streak of one.</td>
+</tr>
+<tr>
+<td>Dashboard</td>
+<td>Mobile navigation across roles</td>
+<td>Selected a destination in each role's drawer at 390 × 844 and checked its position after navigation.</td>
+<td class="FIXED">FIXED</td>
+<td>The open drawer obscured the destination.</td>
+<td>Close the drawer when a navigation link is selected.</td>
+<td>Student, faculty and admin each reached the destination with the drawer closed.</td>
+</tr>
+<tr>
+<td>Profile</td>
+<td>Profile persistence</td>
+<td>Edited account data, reloaded and fetched the profile again through the normal signed-in flow.</td>
+<td class="PASS">PASS</td>
+<td>—</td>
+<td>—</td>
+<td>The edited profile persisted. The isolated academic fixture was restored after the cross-portal check.</td>
+</tr>
+<tr>
+<td>Academics</td>
+<td>GPA and attendance synchronization</td>
+<td>Saved GPA 7.75 and attendance 87, read them on the student dashboard and through authorized staff access, then submitted GPA 11.</td>
+<td class="FIXED">FIXED</td>
+<td>Snapshot and profile updates could disagree and a new snapshot lacked its required end date.</td>
+<td>Write both models in one transaction, set the period end and validate updates.</td>
+<td>Both numbers persisted. The out-of-range value was rejected and the prior values survived.</td>
+</tr>
+<tr>
+<td>Academics</td>
+<td>GPA scale administration</td>
+<td>Changed a synthetic student's scale to four using admin access, read it and restored the prior scale.</td>
+<td class="PASS">PASS</td>
+<td>—</td>
+<td>—</td>
+<td>Scale change and restoration succeeded.</td>
+</tr>
+<tr>
+<td>Academics</td>
+<td>Transcript-based semester CGPA</td>
+<td>Inspected the profile schema, academic snapshots and exposed forms for semester credits and a transcript calculation.</td>
+<td class="NOT-IMPLEMENTED">NOT IMPLEMENTED</td>
+<td>Students have a stored GPA and scale. There is no transcript or credit-weighted semester calculator.</td>
+<td>—</td>
+<td>No calculation to verify.</td>
+</tr>
+<tr>
+<td>Portfolio</td>
+<td>Copy public portfolio link</td>
+<td>Set a test external portfolio URL, clicked Copy Link in Chromium and read the clipboard.</td>
+<td class="FIXED">FIXED</td>
+<td>The copy button had no working action.</td>
+<td>Copy the configured portfolio URL and direct users to profile setup when it is absent.</td>
+<td>Clipboard matched the saved URL. Restored the original fixture links.</td>
+</tr>
+<tr>
+<td>Portfolio</td>
+<td>Print and PDF</td>
+<td>Activated the print button, checked print styling and generated a PDF with Chromium.</td>
+<td class="FIXED">FIXED</td>
+<td>The download button had no working action.</td>
+<td>Invoke browser print and style the portfolio for Print / Save PDF.</td>
+<td>Print was requested and Chromium produced PDF bytes with the portfolio visible.</td>
+</tr>
+<tr>
+<td>Activities</td>
+<td>Submit, revise and approve</td>
+<td>Submitted an activity, requested revision as faculty, edited it as the student, approved it and checked the dashboard.</td>
+<td class="PASS">PASS</td>
+<td>—</td>
+<td>—</td>
+<td>Approval and the updated dashboard count persisted. The hosted student also created, edited and removed a QA activity.</td>
+</tr>
+<tr>
+<td>On-duty</td>
+<td>Request and attendance approval</td>
+<td>Submitted a request from a student with an assigned advisor, reviewed it as faculty and checked the attendance exemption.</td>
+<td class="PASS">PASS</td>
+<td>—</td>
+<td>—</td>
+<td>The isolated request reached its assigned faculty member and approval was reflected in attendance.</td>
+</tr>
+<tr>
+<td>On-duty</td>
+<td>Hosted request delivery</td>
+<td>Opened the authorized form on the hosted bgupta account.</td>
+<td class="BLOCKED">BLOCKED</td>
+<td>The new account had no assigned faculty recipient.</td>
+<td>—</td>
+<td>No hosted request was delivered. The assigned-advisor workflow passed locally.</td>
+</tr>
+<tr>
+<td>Developer</td>
+<td>GitHub public repositories</td>
+<td>Synced the supplied GitHub handle through the app and compared its public repository count with GitHub.</td>
+<td class="PASS">PASS</td>
+<td>—</td>
+<td>—</td>
+<td>Both returned 22 public repositories at test time. The app recorded partial sync.</td>
+</tr>
+<tr>
+<td>Developer</td>
+<td>Authenticated GitHub metrics</td>
+<td>Checked the full contribution-calendar and pull-request path and the sync status for the supplied handle.</td>
+<td class="BLOCKED">BLOCKED</td>
+<td>The backend lacked a usable GitHub token for GraphQL.</td>
+<td>—</td>
+<td>Public REST worked. Calendar math and partial-failure handling passed with controlled fixtures.</td>
+</tr>
+<tr>
+<td>Developer</td>
+<td>Codeforces rating and contests</td>
+<td>Synced the supplied handle and compared the values with the provider.</td>
+<td class="PASS">PASS</td>
+<td>—</td>
+<td>—</td>
+<td>Both reported rating 815 and two contests. The app recorded a successful sync.</td>
+</tr>
+<tr>
+<td>Developer</td>
+<td>Score weights and persistence</td>
+<td>Recomputed the composite from the five stored dimension scores and effective weights. Read student and admin views.</td>
+<td class="PASS">PASS</td>
+<td>—</td>
+<td>—</td>
+<td>Rounded independent total, student result and authorized admin result were all 64. Faculty visibility follows its narrower projection.</td>
+</tr>
+<tr>
+<td>Developer</td>
+<td>Repeated sync and missing data</td>
+<td>Repeated both platform syncs. Counted persisted milestone identities. Ran controlled missing, zero and provider-failure cases.</td>
+<td class="PASS">PASS</td>
+<td>—</td>
+<td>—</td>
+<td>Cooldown applied to both retries. Two history entries had two unique milestone identities. Controlled score tests passed.</td>
+</tr>
+<tr>
+<td>Developer</td>
+<td>Live LeetCode metrics</td>
+<td>Ran the conditional provider smoke check and the local success and partial-failure fixtures.</td>
+<td class="BLOCKED">BLOCKED</td>
+<td>The proxy returned 429 in an earlier run. No designated LeetCode account was available for an end-to-end app sync.</td>
+<td>—</td>
+<td>The final backend smoke test reached the public proxy successfully. Fixture syncs passed. Live per-account sync remains unverified.</td>
+</tr>
+<tr>
+<td>Developer</td>
+<td>LinkedIn activity ingestion</td>
+<td>Inspected the LinkedIn reference-link implementation and scoring tests.</td>
+<td class="NOT-IMPLEMENTED">NOT IMPLEMENTED</td>
+<td>The application stores reference information. It has no verified LinkedIn activity feed for scoring.</td>
+<td>—</td>
+<td>Reference-link handling has local automated coverage.</td>
+</tr>
+<tr>
+<td>Documents</td>
+<td>Résumé upload and replacement</td>
+<td>Uploaded two different synthetic PDFs to the same student, with real Cloudinary storage and real Gemini analysis.</td>
+<td class="PASS">PASS</td>
+<td>—</td>
+<td>—</td>
+<td>Both uploads returned 201. Two versions persisted with exactly one current analysis.</td>
+</tr>
+<tr>
+<td>Documents</td>
+<td>Résumé retrieval across roles</td>
+<td>Signed the student in again and downloaded each stored version as the student, assigned faculty and admin.</td>
+<td class="PASS">PASS</td>
+<td>—</td>
+<td>—</td>
+<td>Returned bytes matched both original PDFs for all three roles.</td>
+</tr>
+<tr>
+<td>AI</td>
+<td>Résumé scoring</td>
+<td>Submitted both PDFs for real Gemini analysis and read persisted results. Also tested a hosted student résumé.</td>
+<td class="PASS">PASS</td>
+<td>—</td>
+<td>—</td>
+<td>Both local analyses completed with ATS 44. The separate hosted example returned ATS 46.</td>
+</tr>
+<tr>
+<td>Documents</td>
+<td>Certificate PDF extraction, local build</td>
+<td>Uploaded a synthetic text PDF, extracted with real Gemini, repeated extraction and retrieved metadata and file bytes.</td>
+<td class="PASS">PASS</td>
+<td>—</td>
+<td>—</td>
+<td>Cloudinary upload returned 201. Title matched the document. A repeated extraction kept one certificate record for that upload.</td>
+</tr>
+<tr>
+<td>Documents</td>
+<td>Certificate extraction, hosted site</td>
+<td>Submitted a PDF through the hosted student portal on 25 November. Compared with a PNG and a PDF through the local build.</td>
+<td class="FAIL">FAIL</td>
+<td>Hosted PDF extraction returned HTTP 500. Hosted PNG extraction succeeded.</td>
+<td>The local PDF path already completed with real providers. The hosted cause is unconfirmed.</td>
+<td>The local success does not verify the deployed endpoint. A hosted retest is outstanding.</td>
+</tr>
+<tr>
+<td>Documents</td>
+<td>Cold-cache certificate access and removal</td>
+<td>Restarted the local backend, opened a certificate as student, assigned faculty and admin, then removed its entry from the owner's profile.</td>
+<td class="PASS">PASS</td>
+<td>—</td>
+<td>—</td>
+<td>All three PDF reads returned 200. The deleted certificate entry was absent on a fresh profile read.</td>
+</tr>
+<tr>
+<td>Documents</td>
+<td>Cloudinary purge on certificate removal</td>
+<td>Inspected the removal code and compared its behavior with the preceding profile-deletion check.</td>
+<td class="NOT-IMPLEMENTED">NOT IMPLEMENTED</td>
+<td>Removing the certificate pulls the profile entry. There is no corresponding Cloudinary asset deletion.</td>
+<td>—</td>
+<td>Underlying provider assets can remain.</td>
+</tr>
+<tr>
+<td>Documents</td>
+<td>Delete résumé versions</td>
+<td>Inspected résumé routes, history controls and file operations.</td>
+<td class="NOT-IMPLEMENTED">NOT IMPLEMENTED</td>
+<td>No student résumé deletion operation is exposed.</td>
+<td>—</td>
+<td>Replacement and historical downloads were exercised separately.</td>
+</tr>
+<tr>
+<td>Documents</td>
+<td>Invalid and oversized files</td>
+<td>Submitted malformed or empty PDF content and an oversized résumé to the local upload flow.</td>
+<td class="FIXED">FIXED</td>
+<td>An upload-size error was reported as an internal error.</td>
+<td>Map the multipart size limit to HTTP 413 and other multipart input errors to 400.</td>
+<td>Oversized résumé returned 413. Invalid test inputs were rejected with 400.</td>
+</tr>
+<tr>
+<td>AI</td>
+<td>Chat and history</td>
+<td>Asked a SQL question, checked the real response and accessed conversation history and archive controls.</td>
+<td class="PASS">PASS</td>
+<td>—</td>
+<td>—</td>
+<td>The response addressed SQL. History and archive requests succeeded.</td>
+</tr>
+<tr>
+<td>AI</td>
+<td>Recommendations and learning roadmap</td>
+<td>Read hosted recommendations and requested a two-week SQL roadmap through the real provider locally.</td>
+<td class="PASS">PASS</td>
+<td>—</td>
+<td>—</td>
+<td>Four recommendations appeared on the hosted account. The local roadmap request succeeded.</td>
+</tr>
+<tr>
+<td>AI</td>
+<td>Failure handling with controlled providers</td>
+<td>Ran malformed response, timeout, retry and prior-analysis preservation cases in the backend suites.</td>
+<td class="PASS">PASS</td>
+<td>—</td>
+<td>—</td>
+<td>The controlled failure cases passed. Live provider quota exhaustion was not induced.</td>
+</tr>
+<tr>
+<td>Placements</td>
+<td>Publish, apply and review</td>
+<td>Created and published a drive as admin, applied as an eligible student, attempted a duplicate and reviewed the application as admin.</td>
+<td class="PASS">PASS</td>
+<td>—</td>
+<td>—</td>
+<td>The duplicate was rejected. Shortlisting and closure persisted in student history. The browser also exercised interview scheduling and selection.</td>
+</tr>
+<tr>
+<td>Placements</td>
+<td>Expired postings</td>
+<td>Ran deadline and expired-application cases, including the date reconciliation dry run on the isolated database.</td>
+<td class="PASS">PASS</td>
+<td>—</td>
+<td>—</td>
+<td>Expired and unverified deadlines rejected applications. The dry run preserved data.</td>
+</tr>
+<tr>
+<td>Placements</td>
+<td>Delete new opportunity records</td>
+<td>Inspected the newer opportunities router for a delete operation.</td>
+<td class="NOT-IMPLEMENTED">NOT IMPLEMENTED</td>
+<td>Admins can edit, publish and close a drive. The newer workflow has no delete route.</td>
+<td>—</td>
+<td>Deletion is available through the separate legacy placement API.</td>
+</tr>
+<tr>
+<td>Scholarships</td>
+<td>Create, publish and apply</td>
+<td>Created a scholarship, published it and applied as a matching student using the browser.</td>
+<td class="PASS">PASS</td>
+<td>—</td>
+<td>—</td>
+<td>The student received submission confirmation. The hosted QA account had no matching scholarship during inspection.</td>
+</tr>
+<tr>
+<td>Support</td>
+<td>Create and route a ticket</td>
+<td>Submitted one authorized hosted QA ticket. Locally created a ticket and checked staff routing.</td>
+<td class="PASS">PASS</td>
+<td>—</td>
+<td>—</td>
+<td>Hosted ticket TKT-20261125-1493 was created and retained. The isolated ticket appeared for assigned staff.</td>
+</tr>
+<tr>
+<td>Support</td>
+<td>Reply, close and read history</td>
+<td>Replied as assigned faculty, closed as admin, read the response as the student and tried a further reply.</td>
+<td class="PASS">PASS</td>
+<td>—</td>
+<td>—</td>
+<td>The response remained visible and the closed ticket rejected the additional reply.</td>
+</tr>
+<tr>
+<td>Support</td>
+<td>Form validation</td>
+<td>Submitted missing required fields and an invalid category through the local API.</td>
+<td class="PASS">PASS</td>
+<td>—</td>
+<td>—</td>
+<td>Both cases returned HTTP 400.</td>
+</tr>
+<tr>
+<td>Faculty</td>
+<td>Advisee and document access</td>
+<td>Signed in as faculty, fetched assigned records and retrieved the synthetic student's documents.</td>
+<td class="PASS">PASS</td>
+<td>—</td>
+<td>—</td>
+<td>Authorized staff reads succeeded. The faculty profile projection limits which scoring details are returned.</td>
+</tr>
+<tr>
+<td>Coordinator</td>
+<td>Department oversight</td>
+<td>Signed in through the coordinator path and exercised the role-specific browser flow and API reads.</td>
+<td class="PASS">PASS</td>
+<td>—</td>
+<td>—</td>
+<td>The coordinator reached the correct dashboard and authorized reads succeeded.</td>
+</tr>
+<tr>
+<td>Admin</td>
+<td>Faculty lifecycle</td>
+<td>Provisioned a synthetic faculty account, listed it, updated it, deactivated it and attempted a subsequent normal login.</td>
+<td class="PASS">PASS</td>
+<td>—</td>
+<td>—</td>
+<td>Admin operations persisted and deactivated login returned 403.</td>
+</tr>
+<tr>
+<td>Admin</td>
+<td>Announcements and events</td>
+<td>Published a targeted announcement and an event. Read the student notification, registered for the event and checked student registration state.</td>
+<td class="PASS">PASS</td>
+<td>—</td>
+<td>—</td>
+<td>Both changes appeared on the intended student account in the isolated deployment.</td>
+</tr>
+<tr>
+<td>Staff</td>
+<td>Hosted staff portals</td>
+<td>Checked access available for production faculty, coordinator and admin verification.</td>
+<td class="BLOCKED">BLOCKED</td>
+<td>No designated hosted staff credentials were supplied.</td>
+<td>—</td>
+<td>Staff workflows were exercised against the local build and isolated database.</td>
+</tr>
+<tr>
+<td>Privacy</td>
+<td>Tracked production backup</td>
+<td>Inspected tracked-file metadata and checked the ignore rule after the approved removal.</td>
+<td class="FIXED">FIXED</td>
+<td>A tracked export included identifiers and metadata for 36 real users.</td>
+<td>Removed the working-tree copy and ignored future matching exports.</td>
+<td>The file is absent from the current tree. Historical Git objects still contain the earlier export.</td>
+</tr>
+<tr>
+<td>Profile</td>
+<td>Zero and missing academic values</td>
+<td>Entered zero for GPA and attendance through the student form, saved, reloaded, cleared both fields and inspected the persisted profile.</td>
+<td class="FIXED">FIXED</td>
+<td>Truthiness checks hid zero and dropped cleared values.</td>
+<td>Render zero explicitly and send null when the student clears a field.</td>
+<td>Browser and API regression passed. Original fixture values were restored.</td>
+</tr>
+<tr>
+<td>Placements</td>
+<td>Legacy posting eligibility and duplicate applications</td>
+<td>Created a restricted legacy posting, adjusted its threshold and checked listing and application against a 3.0-on-4.0 profile. Submitted two eligible applications concurrently.</td>
+<td class="FIXED">FIXED</td>
+<td>Legacy listing omitted minimum GPA. Its apply operation did not enforce the same eligibility criteria and allowed a race between duplicate checks.</td>
+<td>Share the eligibility query for listing and atomic application updates, normalize to the posting's ten-point scale, and enforce capacity during the update.</td>
+<td>An 8.0 cutoff excluded the student. A 7.5 cutoff admitted them. The two concurrent submissions produced one acceptance and one conflict.</td>
+</tr>
+<tr>
+<td>Placements</td>
+<td>Legacy posting administration</td>
+<td>Created, edited and listed a synthetic posting, applied as student, tested a duplicate, deleted the posting as admin and reread the student list.</td>
+<td class="PASS">PASS</td>
+<td>—</td>
+<td>—</td>
+<td>The revised title appeared. The duplicate returned 409 and the deleted record disappeared.</td>
+</tr>
+<tr>
+<td>Placements</td>
+<td>New-format drive edits</td>
+<td>Edited a draft title and eligibility as admin, published, opened it as student, then closed it.</td>
+<td class="PASS">PASS</td>
+<td>—</td>
+<td>—</td>
+<td>The student saw the edited title. The close request succeeded.</td>
+</tr>
+<tr>
+<td>Placements</td>
+<td>Invalid opportunity input</td>
+<td>Created a draft with missing mandatory passing year, then submitted the corrected draft.</td>
+<td class="FIXED">FIXED</td>
+<td>A schema validation failure was logged and returned as HTTP 500.</td>
+<td>Return the field validation messages with HTTP 400.</td>
+<td>Invalid draft returned 400. Corrected draft returned 201.</td>
+</tr>
+<tr>
+<td>Placements and scholarships</td>
+<td>Department-restricted eligibility</td>
+<td>Exercised the eligibility service with a restricted department, an absent student department and a matching department.</td>
+<td class="FIXED">FIXED</td>
+<td>Some restricted records admitted a student with no department.</td>
+<td>Require a department match whenever the configured restriction list is nonempty.</td>
+<td>Both services rejected the missing department. A matching placement department was admitted.</td>
+</tr>
+<tr>
+<td>Placements</td>
+<td>Passing-year matching</td>
+<td>Traced the saved drive passing year through the eligibility function and student schema.</td>
+<td class="NOT-IMPLEMENTED">NOT IMPLEMENTED</td>
+<td>Posting a drive requires a passing year. The student record and matcher do not provide graduation-year verification.</td>
+<td>—</td>
+<td>Semester, department and academic threshold checks are distinct from graduation-year matching.</td>
+</tr>
+<tr>
+<td>Notifications</td>
+<td>Read, mark all and delete</td>
+<td>Created a targeted announcement, found its student notification, marked it read, marked all read and removed the synthetic notification.</td>
+<td class="PASS">PASS</td>
+<td>—</td>
+<td>—</td>
+<td>The individual record became read and the unread count returned to zero.</td>
+</tr>
+<tr>
+<td>Support</td>
+<td>Length, repeat submissions and timestamps</td>
+<td>Submitted an overlong description, then submitted two identical valid requests and opened one as admin.</td>
+<td class="PASS">PASS</td>
+<td>—</td>
+<td>—</td>
+<td>The invalid description returned 400. The two valid submissions had distinct IDs and a persisted timestamp. The service treats them as separate tickets.</td>
+</tr>
+<tr>
+<td>Privacy</td>
+<td>Request and error log redaction</td>
+<td>Ran nested sensitive-key checks against the logger and reviewed request/error path handling.</td>
+<td class="FIXED">FIXED</td>
+<td>Mixed-case token and password fields could miss redaction. Logged URLs could retain a query string.</td>
+<td>Normalize sensitive keys and omit query strings from logged request and error paths.</td>
+<td>All tested credential-shaped fields returned the redaction marker.</td>
+</tr>
+<tr>
+<td>Test infrastructure</td>
+<td>Database selection for local browser tests</td>
+<td>Checked how a local browser run selected its test database, then verified implicit remote selection is rejected before connecting.</td>
+<td class="FIXED">FIXED</td>
+<td>The test helper loaded the remote test URI from server configuration when the launch omitted an explicit override. Logs recorded clears in 15 test collections.</td>
+<td>Require an explicitly supplied remote test URI for a local browser run. Final runs set loopback URIs explicitly.</td>
+<td>The implicit remote reset was refused. The earlier remote test database's prior contents and restoration are unverified.</td>
+</tr>
+<tr>
+<td>Administration</td>
+<td>Account creation for students</td>
+<td>Inspected the admin user-management router and the public student registration flow.</td>
+<td class="NOT-IMPLEMENTED">NOT IMPLEMENTED</td>
+<td>Admins can create faculty accounts. Students register through their own signup flow. No dedicated admin-create-student operation exists.</td>
+<td>—</td>
+<td>Student self-registration and admin management of existing accounts are separate operations.</td>
+</tr>
+<tr>
+<td>Admin</td>
+<td>Talent search and Excel export</td>
+<td>Registered an eligible synthetic student, searched by name, opened the candidate drawer, closed it with Escape and downloaded the workbook.</td>
+<td class="PASS">PASS</td>
+<td>—</td>
+<td>—</td>
+<td>The drawer showed the matching student. The download contained an XLSX ZIP header and a nonempty workbook.</td>
+</tr>
+<tr>
+<td>Admin</td>
+<td>Student updates and deactivation</td>
+<td>Changed that synthetic student's name as admin, opened their record and deactivated the account.</td>
+<td class="PASS">PASS</td>
+<td>—</td>
+<td>—</td>
+<td>Admin detail returned the revised name and the deactivation request succeeded.</td>
+</tr>
+<tr>
+<td>AI</td>
+<td>Backoff during real-provider checks</td>
+<td>Repeated the PDF extraction browser check on 27 November with real provider calls.</td>
+<td class="FIXED">FIXED</td>
+<td>Real-provider requests in test mode retried after 15–30 ms as if Gemini were mocked. One browser run timed out during rate limiting.</td>
+<td>Restricted accelerated retry delays to injected test clients so live-provider tests use normal backoff.</td>
+<td>The final live run used two- and four-second backoff under rate limiting and the certificate browser test passed. External quota can still delay or prevent extraction.</td>
+</tr>
+<tr>
+<td>Infrastructure</td>
+<td>Rate-limit configuration on auth, contact and tickets</td>
+<td>Reviewed route initialization, restarted the API and exercised normal sign-in and ticket creation.</td>
+<td class="PASS">PASS</td>
+<td>Custom key generators had been passing request and response objects to an IP utility.</td>
+<td>Use the library defaults for IP-based limits and the user ID for authenticated ticket creation, with req.ip as fallback.</td>
+<td>Normal requests completed. Per-client throttling thresholds under load were not exercised.</td>
+</tr>
+<tr>
+<td>Academics and eligibility</td>
+<td>GPA scale in the student profile and opportunity matching</td>
+<td>Set a synthetic student to GPA 3.0 on a four-point scale. Opened the profile in Chromium, published a drive and a scholarship with 7.5/10 cutoffs, and checked both student matching APIs.</td>
+<td class="FIXED">FIXED</td>
+<td>The profile always displayed a ten-point label. New-format drives and scholarships compared raw values across different scales.</td>
+<td>Display the configured scale and compare eligibility thresholds using the same normalized ten-point GPA as the legacy posting path.</td>
+<td>The profile displayed 3 on a four-point scale, and both matching APIs marked the student eligible. The test restored the original GPA and scale.</td>
+</tr>
+</tbody>
+</table>
+</div>
+<h2>Coverage boundaries and remaining work</h2>
+<p>The GitHub calendar requires working GraphQL authentication. A LeetCode public smoke check recovered after an earlier rate limit. End-to-end app sync for a designated LeetCode account remains unverified. An accessible reset mailbox, authorized hosted staff accounts, an assigned hosted advisor and deployment evidence are needed for the outstanding end-to-end confirmations. No cloud purge or credit-weighted transcript workflow exists. Data-plane checks used synthetic records and ordinary role permissions.</p>
+<p>Page visits and automated suites do not establish coverage of every button, browser, file format, concurrent request, staff report, pagination edge case or provider outage. Whole-account restoration, independent reconciliation of every aggregate, and production performance under load remain unverified. Client lint completed on 27 November with nine warnings and zero errors. The production frontend build succeeded.</p>
+<h2>Files changed during the audit</h2>
+<h3>Student interface</h3>
+<ul>
+<li>
+<code>client/src/App.css</code>
+</li>
+<li>
+<code>client/src/components/StudentDashboardCharts.jsx</code>
+</li>
+<li>
+<code>client/src/pages/DashboardPage.jsx</code>
+</li>
+<li>
+<code>client/src/pages/ProfilePage.jsx</code>
+</li>
+<li>
+<code>client/src/pages/PortfolioPage.jsx</code>
+</li>
+<li>
+<code>client/src/layouts/StudentLayout.jsx</code>
+</li>
+<li>
+<code>client/src/layouts/FacultyLayout.jsx</code>
+</li>
+<li>
+<code>client/src/layouts/AdminLayout.jsx</code>
+</li>
+</ul>
+<h3>Session and request handling</h3>
+<ul>
+<li>
+<code>client/src/api/auth.api.js</code>
+</li>
+<li>
+<code>client/src/api/index.js</code>
+</li>
+<li>
+<code>server/routes/auth.js</code>
+</li>
+<li>
+<code>server/routes/support.js</code>
+</li>
+<li>
+<code>server/routes/tickets.js</code>
+</li>
+<li>
+<code>server/middleware/requestLogger.js</code>
+</li>
+<li>
+<code>server/middleware/error.js</code>
+</li>
+</ul>
+<h3>Academic and placement behavior</h3>
+<ul>
+<li>
+<code>server/controllers/analyticsController.js</code>
+</li>
+<li>
+<code>server/services/eligibilityService.js</code>
+</li>
+<li>
+<code>server/controllers/placementController.js</code>
+</li>
+<li>
+<code>server/controllers/opportunityController.js</code>
+</li>
+<li>
+<code>server/controllers/aiController.js</code>
+</li>
+</ul>
+<h3>Privacy, tests and reporting</h3>
+<ul>
+<li>
+<code>.gitignore</code>
+</li>
+<li>
+<code>server/users_prod_backup.json (removed)</code>
+</li>
+<li>
+<code>testing/e2e/student.spec.js</code>
+</li>
+<li>
+<code>testing/e2e/v2_features.spec.js</code>
+</li>
+<li>
+<code>testing/e2e/student-dashboard-regressions.spec.js</code>
+</li>
+<li>
+<code>server/tests/integration/legacyPlacementEligibility.integration.test.js</code>
+</li>
+<li>
+<code>testing/helpers/db.js</code>
+</li>
+<li>
+<code>docs/website-audit.html</code>
+</li>
+</ul>
+<p>The repository advanced on 26 November. The file list records audit changes across the sessions. Separate changes to placement deadline handling, placement dashboards, and activity/analytics test-account filtering were present in the working tree or intervening commits. These involved client/src/pages/AdminPlacementDashboard.jsx, client/src/pages/StudentPlacementDashboard.jsx, client/src/utils/opportunityDeadline.js, server/scripts/reconcileOpportunityDeadlines.js, server/tests/unit/v13SprintIntegrity.unit.test.js, server/utils/opportunityDeadline.js and server/controllers/activityController.js. Separate edits also touched the analytics and opportunity controllers.</p>
+<details>
+<summary>API inventory by module</summary>
+<p>Literal Express router registrations in the current source. An entry identifies an implemented endpoint. Operation-level evidence appears in the matrix.</p>
+<div class="inventory">
+<table>
+<thead>
+<tr>
+<th scope="col">Module</th>
+<th scope="col">Registered operations</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>/api/health</td>
+<td>GET /api/health
+GET /api/health/ready
+GET /api/health/diagnostics/github</td>
+</tr>
+<tr>
+<td>/api/auth</td>
+<td>POST /api/auth/register
+POST /api/auth/login
+POST /api/auth/forgot-password
+POST /api/auth/reset-password
+GET /api/auth/me
+POST /api/auth/refresh</td>
+</tr>
+<tr>
+<td>/api/users</td>
+<td>POST /api/users/faculty
+PUT /api/users/assign-advisor
+GET /api/users/advisor/health
+GET /api/users/advisor/students
+GET /api/users
+GET /api/users/talent-discovery
+GET /api/users/me
+GET /api/users/:id
+PUT /api/users/:id
+DELETE /api/users/:id</td>
+</tr>
+<tr>
+<td>/api/profile</td>
+<td>GET /api/profile/me
+PUT /api/profile/me
+PUT /api/profile/me/basic
+PUT /api/profile/me/coding
+DELETE /api/profile/certifications/:certId
+GET /api/profile/:userId
+PUT /api/profile/:userId/gpa-scale</td>
+</tr>
+<tr>
+<td>/api/activities</td>
+<td>POST /api/activities
+GET /api/activities/my
+GET /api/activities/pending/all
+GET /api/activities/:id
+PUT /api/activities/:id
+DELETE /api/activities/:id
+PUT /api/activities/:id/review</td>
+</tr>
+<tr>
+<td>/api/analytics</td>
+<td>POST /api/analytics/study-session
+GET /api/analytics/progress
+GET /api/analytics/dashboard
+PUT /api/analytics/academic
+GET /api/analytics/system
+GET /api/analytics/faculty-activity-stats
+GET /api/analytics/coordinator
+GET /api/analytics/placements</td>
+</tr>
+<tr>
+<td>/api/ai</td>
+<td>POST /api/ai/chat
+GET /api/ai/recommendations
+POST /api/ai/roadmap
+GET /api/ai/chats
+GET /api/ai/chats/:id
+DELETE /api/ai/chats/:id
+POST /api/ai/analyze-resume
+POST /api/ai/extract-certificate</td>
+</tr>
+<tr>
+<td>/api/placements</td>
+<td>GET /api/placements/my
+POST /api/placements/:id/apply
+GET /api/placements
+POST /api/placements
+PUT /api/placements/:id
+DELETE /api/placements/:id</td>
+</tr>
+<tr>
+<td>/api/events</td>
+<td>GET /api/events/my
+POST /api/events/:id/register
+DELETE /api/events/:id/register
+GET /api/events/:id/registrations
+GET /api/events
+POST /api/events
+PUT /api/events/:id
+DELETE /api/events/:id</td>
+</tr>
+<tr>
+<td>/api/notifications</td>
+<td>GET /api/notifications
+PUT /api/notifications/read-all
+PUT /api/notifications/:id/read
+DELETE /api/notifications/:id</td>
+</tr>
+<tr>
+<td>/api/upload</td>
+<td>POST /api/upload/avatar
+POST /api/upload/resume
+POST /api/upload/proof
+POST /api/upload/certificate
+GET /api/upload/resume/analyses
+GET /api/upload/resume/analyses/:id
+GET /api/upload/resume/signed-url/:id
+GET /api/upload/resume/view/:id
+GET /api/upload/certificate/view/:certId
+GET /api/upload/proxy</td>
+</tr>
+<tr>
+<td>/api/coding</td>
+<td>POST /api/coding/link/:platform
+DELETE /api/coding/link/:platform
+POST /api/coding/unlink/:platform</td>
+</tr>
+<tr>
+<td>/api/od</td>
+<td>POST /api/od/request
+GET /api/od/my
+PUT /api/od/request/:id
+GET /api/od/pending
+PUT /api/od/review/:id
+GET /api/od</td>
+</tr>
+<tr>
+<td>/api/announcements</td>
+<td>GET /api/announcements
+POST /api/announcements
+PUT /api/announcements/:id
+DELETE /api/announcements/:id
+GET /api/announcements/my</td>
+</tr>
+<tr>
+<td>/api/opportunities</td>
+<td>GET /api/opportunities/matching
+GET /api/opportunities
+GET /api/opportunities/:id
+POST /api/opportunities
+PUT /api/opportunities/:id
+PUT /api/opportunities/:id/publish
+PUT /api/opportunities/:id/close</td>
+</tr>
+<tr>
+<td>/api/applications</td>
+<td>POST /api/applications/opportunity/:id/apply
+POST /api/applications/:id/withdraw
+GET /api/applications/my
+GET /api/applications/opportunity/:id
+PUT /api/applications/:id/status
+PUT /api/applications/:id/interview</td>
+</tr>
+<tr>
+<td>/api/scholarships</td>
+<td>GET /api/scholarships/matching
+POST /api/scholarships/:id/apply
+GET /api/scholarships/my
+POST /api/scholarships
+PUT /api/scholarships/:id/publish
+PUT /api/scholarships/:id/close
+GET /api/scholarships/scholarship/:id
+PUT /api/scholarships/application/:id
+GET /api/scholarships</td>
+</tr>
+<tr>
+<td>/api/developer</td>
+<td>POST /api/developer/sync/github
+POST /api/developer/sync/leetcode
+POST /api/developer/sync/codeforces
+POST /api/developer/sync/linkedin
+POST /api/developer/sync/all</td>
+</tr>
+<tr>
+<td>/api/support</td>
+<td>POST /api/support/contact
+GET /api/support/contact</td>
+</tr>
+<tr>
+<td>/api/tickets</td>
+<td>GET /api/tickets/summary
+GET /api/tickets/all
+GET /api/tickets/assigned
+POST /api/tickets
+GET /api/tickets
+GET /api/tickets/:id
+POST /api/tickets/:id/reply
+PATCH /api/tickets/:id/assign
+PATCH /api/tickets/:id/status</td>
+</tr>
+<tr>
+<td>/api/tracks</td>
+<td>GET /api/tracks
+PATCH /api/tracks/set</td>
+</tr>
+<tr>
+<td>/api/public</td>
+<td>GET /api/public/metrics</td>
+</tr>
+</tbody>
+</table>
+</div>
+</details>
+<h2>V14 Stabilization &amp; Reconciliation Summary (30 November 2026)</h2>
+<p>Executed on stabilization branch <code>release/v14-stabilization</code> (base <code>4b1f1b6f5b9da28b3754be5147cd64da0bf8b8d2</code>; source SHA-256 <code>480f443f0e244fb276f94c389bcf64f9cac073f4ec51741866a4004410a35bf</code> across <code>388</code> source files).</p>
+<div class="wide">
+<table>
+<thead>
+<tr>
+<th scope="col">Workstream</th>
+<th scope="col">Root Cause Resolved</th>
+<th scope="col">Verification Result</th>
+<th scope="col">Status</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>AI Coach &amp; Gemini Failover</td>
+<td>Primary <code>gemini-3.8-flash</code> repeated retries/timeouts (&gt;45s), mock fallback saved as chat history, <code>AIChatPage</code> greeting effect resetting active chats on profile updates, and retry duplicating user turns.</td>
+<td>Unit tests (<code>aiCoachV14.unit.test.js</code>), integration transaction checks, E2E <code>v14_stabilization.spec.js</code>, and live Gemini checks (Deloitte HCE <code>19.26s</code>, DSA <code>5.11s</code> via <code>gemini-3.5-flash-lite</code>).</td>
+<td class="PASS">VERIFIED LOCALLY</td>
+</tr>
+<tr>
+<td>V13 Analytics &amp; Test Filters</td>
+<td><code>StudentDashboardCharts.jsx</code> collapsed <code>Rejected</code> into <code>Needs Revision</code>; analytics summaries omitted <code>Needs Revision</code> &amp; coordinator <code>isArchived</code> filter; <code>NODE_ENV=test</code> bypassed <code>TEST_EMAIL_REGEX</code>.</td>
+<td>Unit &amp; integration assertions plus E2E Admin Analytics &amp; Faculty Approvals UI verification.</td>
+<td class="PASS">VERIFIED LOCALLY</td>
+</tr>
+<tr>
+<td>Code Review Findings A–I &amp; UI Polish</td>
+<td>Admin universal <code>AcademicReview</code>/<code>DocumentReview</code> in <code>AdminAdvisors.jsx</code>; <code>verifyAcademics</code> 400/403/404 guards; two-stage <code>ACADEMIC_VERIFICATION_ENFORCEMENT</code>; <code>ResumeAnalyzerPage</code> refresh/error/deletion state; <code>Activity</code>/<code>OD</code> 4xx status preservation; legacy certificate <code>credentialUrl</code> matching; <code>check-sensitive-files.py</code> regex fix; GPA scale UI/label parity; paused document erasure mode; <code>AuthContext</code> logout/rehydration race; mobile <code>min-w-0</code> responsive grid fix; native Windows replica runner.</td>
+<td>Client lint (`0` errors, `9` pre-existing warnings) &amp; build, <code>274/274</code> unit tests, <code>114/116</code> integration tests (<code>2</code> external skips), <code>93/93</code> Playwright E2E tests (<code>--retries=0</code>), and <code>0</code> working-tree sensitive scan hits.</td>
+<td class="PASS">VERIFIED LOCALLY</td>
+</tr>
+<tr>
+<td>Production Cutover &amp; External Gates</td>
+<td>Missing <code>GITHUB_TOKEN</code>, LeetCode proxy HTTP 429, no Render/Vercel/Atlas console access (<code>vercel</code> CLI token invalid), unconfigured <code>scholrboard-staging-qa</code> secrets/mailbox, historical git blobs (<code>3</code> scan hits), and owner sign-offs on Incident A/B &amp; verification rollout.</td>
+<td>Live external checks partial/unverified; <code>main</code> kept untouched locally; no shared-DB write or production deploy executed.</td>
+<td class="BLOCKED">BLOCKED (EXTERNAL)</td>
+</tr>
+</tbody>
+</table>
+</div>
+</main>
+</html>

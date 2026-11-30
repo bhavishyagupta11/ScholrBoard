@@ -1,0 +1,280 @@
+import { describe, it, beforeEach, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import Activity from '../../models/Activity.js';
+import mongoose from 'mongoose';
+import OdRequest from '../../models/OdRequest.js';
+import Profile from '../../models/Profile.js';
+import User from '../../models/User.js';
+import ScholarshipApplication from '../../models/ScholarshipApplication.js';
+import Asset from '../../models/DocumentAsset.js';
+import Deletion from '../../models/DocumentDeletion.js';
+import { createActivity, updateActivity } from '../../controllers/activityController.js';
+import { createOdRequest, updateOdRequest } from '../../controllers/odController.js';
+import { verifyAcademics } from '../../controllers/profileController.js';
+import { getScholarshipApplications } from '../../controllers/scholarshipController.js';
+import { academicEligibility } from '../../services/academicPolicy.js';
+import { processDeletion, processDueDeletions } from '../../services/documentDeletion.js';
+import { setGeminiClientFactoryForTest, extractCertificate } from '../../controllers/aiController.js';
+import { documentBufferCache } from '../../utils/documentBufferCache.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, '../../..');
+
+const makeRes = () => {
+  const out = { statusCode: 200, body: null };
+  return {
+    out,
+    status(c) { out.statusCode = c; return this; },
+    json(j) { out.body = j; return this; },
+  };
+};
+
+describe('V14 Code-Review Findings A–H Verification', () => {
+  const origNodeEnv = process.env.NODE_ENV;
+  const origEnforce = process.env.ACADEMIC_VERIFICATION_ENFORCEMENT;
+  const origErasure = process.env.DOCUMENT_ERASURE_ENABLED;
+  const origUserFindById = User.findById;
+  const origStartSession = mongoose.startSession;
+  const origProfileUpdateOne = Profile.updateOne;
+  const origProfileFindOne = Profile.findOne;
+  const origProfileFindOneAndUpdate = Profile.findOneAndUpdate;
+  const origActivityCreate = Activity.create;
+  const origActivityFindOne = Activity.findOne;
+  const origOdCreate = OdRequest.create;
+  const origOdFindOne = OdRequest.findOne;
+  const origScholarshipAppFind = ScholarshipApplication.find;
+  const origDeletionFindOne = Deletion.findOne;
+  const origDeletionUpdateOne = Deletion.updateOne;
+  const origDeletionFind = Deletion.find;
+  const origAssetFindById = Asset.findById;
+
+  beforeEach(() => {
+    process.env.NODE_ENV = 'test';
+    delete process.env.ACADEMIC_VERIFICATION_ENFORCEMENT;
+    delete process.env.DOCUMENT_ERASURE_ENABLED;
+  });
+
+  afterEach(() => {
+    User.findById = origUserFindById;
+    mongoose.startSession = origStartSession;
+    Profile.updateOne = origProfileUpdateOne;
+    Profile.findOne = origProfileFindOne;
+    Profile.findOneAndUpdate = origProfileFindOneAndUpdate;
+    Activity.create = origActivityCreate;
+    Activity.findOne = origActivityFindOne;
+    OdRequest.create = origOdCreate;
+    OdRequest.findOne = origOdFindOne;
+    ScholarshipApplication.find = origScholarshipAppFind;
+    Deletion.findOne = origDeletionFindOne;
+    Deletion.updateOne = origDeletionUpdateOne;
+    Deletion.find = origDeletionFind;
+    Asset.findById = origAssetFindById;
+    setGeminiClientFactoryForTest(null);
+    documentBufferCache.clear();
+    if (origNodeEnv !== undefined) process.env.NODE_ENV = origNodeEnv; else delete process.env.NODE_ENV;
+    if (origEnforce !== undefined) process.env.ACADEMIC_VERIFICATION_ENFORCEMENT = origEnforce; else delete process.env.ACADEMIC_VERIFICATION_ENFORCEMENT;
+    if (origErasure !== undefined) process.env.DOCUMENT_ERASURE_ENABLED = origErasure; else delete process.env.DOCUMENT_ERASURE_ENABLED;
+  });
+
+  it('Finding 7H: verifyAcademics returns 404 for admin missing student, 403 for unauthorized faculty/coordinator, 400 on missing req.body', async () => {
+    User.findById = () => ({ select: async () => null });
+    const adminMissingRes = makeRes();
+    await verifyAcademics({ user: { _id: 'adm1', role: 'admin' }, params: { userId: '507f1f77bcf86cd799439011' }, body: undefined }, adminMissingRes);
+    assert.equal(adminMissingRes.out.statusCode, 404);
+
+    const coordRes = makeRes();
+    await verifyAcademics({ user: { _id: 'fac1', role: 'faculty', facultyLevel: 'coordinator' }, params: { userId: '507f1f77bcf86cd799439011' }, body: {} }, coordRes);
+    assert.equal(coordRes.out.statusCode, 403);
+
+    User.findById = () => ({ select: async () => ({ _id: 'stu1', role: 'student', advisorId: 'otherFac' }) });
+    const unassignedFacRes = makeRes();
+    await verifyAcademics({ user: { _id: 'fac2', role: 'faculty', facultyLevel: 'faculty' }, params: { userId: 'stu1' }, body: { values: { gpa: 8.5 } } }, unassignedFacRes);
+    assert.equal(unassignedFacRes.out.statusCode, 403);
+
+    const noBodyRes = makeRes();
+    await verifyAcademics({ user: { _id: 'adm1', role: 'admin' }, params: { userId: 'stu1' }, body: undefined }, noBodyRes);
+    assert.equal(noBodyRes.out.statusCode, 400);
+  });
+
+  it('Finding 7A: academicEligibility enforces verification by default and supports two-stage advisory rollout', () => {
+    const profile = { graduationYear: 2026, gpa: 8.2, gpaScale: 10, attendanceOverall: 85 };
+    const rules = { minCGPA: 7.5, passingYear: 2026, minAttendance: 75 };
+
+    const strict = academicEligibility(profile, rules);
+    assert.equal(strict.eligible, false);
+    assert.equal(strict.code, 'VERIFICATION_REQUIRED');
+
+    process.env.ACADEMIC_VERIFICATION_ENFORCEMENT = 'advisory';
+    const advisory = academicEligibility(profile, rules);
+    assert.equal(advisory.eligible, true);
+    assert.equal(advisory.advisoryVerificationPending, true);
+    assert.ok(advisory.pendingVerificationFields.includes('gpa'));
+
+    // Even in advisory mode, genuine numeric/scale/year mismatches must fail closed
+    const badScale = academicEligibility({ ...profile, gpa: 3.5, gpaScale: 4 }, rules);
+    assert.equal(badScale.eligible, false);
+    assert.equal(badScale.code, 'GPA_EQUIVALENCE_REVIEW');
+  });
+
+  it('Finding 7C: createActivity, updateActivity, createOdRequest, updateOdRequest preserve 409/400 statusCode instead of returning 500', async () => {
+    mongoose.startSession = async () => ({
+      withTransaction: async (fn) => fn(null),
+      endSession: async () => {},
+    });
+    const conflictErr = Object.assign(new Error('Document was withdrawn'), { statusCode: 409 });
+    Activity.create = async () => { throw conflictErr; };
+    const r1 = makeRes();
+    await createActivity({ user: { _id: 'u1' }, body: { title: 'Workshop', category: 'technical', activityDate: '2026-05-01' } }, r1);
+    assert.equal(r1.out.statusCode, 409);
+
+    Activity.findOne = async () => ({
+      _id: 'act1',
+      userId: { toString: () => 'u1' },
+      status: 'Pending',
+      isArchived: false,
+      save: async () => { throw conflictErr; },
+    });
+    const r2 = makeRes();
+    await updateActivity({ user: { _id: 'u1' }, params: { id: 'act1' }, body: { title: 'Updated' } }, r2);
+    assert.equal(r2.out.statusCode, 409);
+
+    User.findById = async () => ({ _id: 'u1', role: 'student', advisorId: 'adv1' });
+    OdRequest.create = async () => { throw conflictErr; };
+    const r3 = makeRes();
+    await createOdRequest({ user: { _id: 'u1' }, body: { eventName: 'Hackathon', eventDate: '2026-05-01', duration: '1 Day' } }, r3);
+    assert.equal(r3.out.statusCode, 409);
+
+    OdRequest.findOne = async () => ({
+      _id: 'od1',
+      studentId: { toString: () => 'u1' },
+      status: 'Pending',
+      save: async () => { throw conflictErr; },
+    });
+    const r4 = makeRes();
+    await updateOdRequest({ user: { _id: 'u1' }, params: { id: 'od1' }, body: { eventName: 'Updated' } }, r4);
+    assert.equal(r4.out.statusCode, 409);
+  });
+
+  it('Finding 7D: extractCertificate matches legacy credentialUrl records without sourceFileUrl', async () => {
+    const userId = '507f1f77bcf86cd799439034';
+    const fileUrl = `https://res.cloudinary.com/demo/image/upload/v1/scholrmind/certificates/${userId}/legacy.png`;
+    documentBufferCache.set(userId, fileUrl, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), 'image/png');
+
+    let processingFilter = null;
+    let finalFilter = null;
+    Profile.findOne = Object.assign(() => ({
+      select: async () => ({
+        certifications: [{ _id: '507f1f77bcf86cd799439099', credentialUrl: fileUrl }],
+      }),
+    }), { mock: true });
+    Profile.updateOne = Object.assign(async (filter) => {
+      processingFilter = filter;
+      return { modifiedCount: 1 };
+    }, { mock: true });
+    Profile.findOneAndUpdate = Object.assign(async (filter, update) => {
+      finalFilter = filter;
+      return {
+        certifications: [{ _id: '507f1f77bcf86cd799439099', title: update.$set['certifications.$.title'], sourceFileUrl: fileUrl }],
+      };
+    }, { mock: true });
+    setGeminiClientFactoryForTest(() => ({
+      getGenerativeModel: () => ({
+        generateContent: async () => ({
+          response: {
+            text: () => JSON.stringify({ title: 'Legacy Cloud Cert', issuedBy: 'Cloud', confidence: 91 }),
+          },
+        }),
+      }),
+    }));
+
+    const res = makeRes();
+    await extractCertificate({ user: { _id: userId }, body: { fileUrl, mimeType: 'image/png' } }, res);
+    assert.equal(res.out.statusCode, 200);
+    assert.equal(res.out.body.certificate._id, '507f1f77bcf86cd799439099');
+    assert.equal(String(processingFilter.certifications.$elemMatch._id), '507f1f77bcf86cd799439099');
+    assert.equal(String(finalFilter['certifications._id']), '507f1f77bcf86cd799439099');
+  });
+
+  it('Finding 7E: check-sensitive-files.py detects real credential patterns without false positives', () => {
+    const pyScript = path.join(repoRoot, 'testing/scripts/check-sensitive-files.py');
+    const pythonCmd = fs.existsSync('C:\\Users\\Sbhav\\anaconda3\\python.exe')
+      ? 'C:\\Users\\Sbhav\\anaconda3\\python.exe'
+      : 'python';
+    const probe = [
+      'import importlib.util',
+      `spec = importlib.util.spec_from_file_location("csf", r"${pyScript}")`,
+      'mod = importlib.util.module_from_spec(spec)',
+      'spec.loader.exec_module(mod)',
+      'mongo_sample = b"mongodb+srv://alice:" + b"secret123@cluster0.abcde." + b"mongodb.net/test"',
+      'pk_sample = b"-----BEGIN RSA PRIVATE " + b"KEY-----\\n" + b"MIIEowIBAAKCAQEA0123456789abcdef0123456789abcdef"',
+      'gh_sample = b"token=" + b"ghp_" + b"0123456789abcdefghijklmnopqrstuvwxyz"',
+      'goog_sample = b"key=" + b"AIza" + b"SyDummyGoogleKey0123456789abcdefghi"',
+      'assert "MongoDB credential" in mod.find_credential_categories(mongo_sample)',
+      'assert "private key" in mod.find_credential_categories(pk_sample)',
+      'assert "GitHub token" in mod.find_credential_categories(gh_sample)',
+      'assert "Google API key" in mod.find_credential_categories(goog_sample)',
+      'assert mod.find_credential_categories(b"https://example.org/docs?q=safe") == []',
+      'print("PY_SCANNER_OK")',
+    ].join('\n');
+    const out = execFileSync(pythonCmd, ['-c', probe], { encoding: 'utf8' });
+    assert.ok(out.includes('PY_SCANNER_OK'));
+  });
+
+  it('Finding 7F: getScholarshipApplications sets eligibilityReviewRequired from policyVersion === 2', async () => {
+    ScholarshipApplication.find = () => ({
+      populate: () => ({
+        sort: async () => [
+          { _id: 'a1', eligibilitySnapshot: { cgpa: 8 }, toObject() { return { _id: 'a1', eligibilitySnapshot: { cgpa: 8 } }; } },
+          { _id: 'a2', eligibilitySnapshot: { cgpa: 8, policyVersion: 2 }, toObject() { return { _id: 'a2', eligibilitySnapshot: { cgpa: 8, policyVersion: 2 } }; } },
+        ],
+      }),
+    });
+    const res = makeRes();
+    await getScholarshipApplications({ params: { id: 'sch1' }, query: {} }, res);
+    assert.equal(res.out.statusCode, 200);
+    assert.equal(res.out.body.applications[0].eligibilityReviewRequired, true);
+    assert.equal(res.out.body.applications[1].eligibilityReviewRequired, false);
+  });
+
+  it('Finding 7G: processDeletion pauses without incrementing attempts or recording fake storage errors when DOCUMENT_ERASURE_ENABLED != true', async () => {
+    let updatePayload = null;
+    Deletion.findOne = async () => ({ _id: 'job1', asset: 'ast1', status: 'pending' });
+    Asset.findById = async () => ({ _id: 'ast1', withdrawn: true, publicId: 'scholrmind/test/doc' });
+    // Avoid hitting mongoose models in holdReason by checking Profile/Resume/etc. isn't reached unless needed -> wait, holdReason calls model.exists; verify processDueDeletions returns cleanly when disabled!
+    await processDueDeletions();
+
+    const ResumeModel = (await import('../../models/ResumeAnalysis.js')).default;
+    const ApplicationModel = (await import('../../models/Application.js')).default;
+    const OdModel = (await import('../../models/OdRequest.js')).default;
+    const TicketMsgModel = (await import('../../models/SupportTicketMessage.js')).default;
+    const origExists = [ApplicationModel.exists, Profile.exists, ResumeModel.exists, Activity.exists, OdModel.exists, TicketMsgModel.exists];
+    ApplicationModel.exists = Profile.exists = ResumeModel.exists = Activity.exists = OdModel.exists = TicketMsgModel.exists = async () => null;
+    try {
+      Deletion.updateOne = async (_f, u) => { updatePayload = u; return { modifiedCount: 1 }; };
+      await processDeletion('job1');
+      assert.equal(updatePayload.$set.status, 'paused');
+      assert.ok(updatePayload.$set.detail.includes('paused'));
+      assert.equal(updatePayload.$inc, undefined);
+    } finally {
+      [ApplicationModel.exists, Profile.exists, ResumeModel.exists, Activity.exists, OdModel.exists, TicketMsgModel.exists] = origExists;
+    }
+  });
+
+  it('Finding 7A/7B/7F UI wiring assertions: AdminAdvisors Review, ResumeAnalyzerPage feedback/refresh, and AdminPlacementDashboard layout', () => {
+    const resumeSrc = fs.readFileSync(path.join(repoRoot, 'client/src/pages/ResumeAnalyzerPage.jsx'), 'utf8');
+    assert.ok(resumeSrc.includes('refreshProfile()'), 'ResumeAnalyzerPage must refreshProfile on current/delete actions');
+    const deletionRenderPos = resumeSrc.indexOf('{deletionStatus && (');
+    const activeSectionPos = resumeSrc.indexOf('{activeId && (');
+    assert.ok(deletionRenderPos > 0 && deletionRenderPos < activeSectionPos, 'deletionStatus must render outside {activeId && ...}');
+
+    const advisorsSrc = fs.readFileSync(path.join(repoRoot, 'client/src/pages/AdminAdvisors.jsx'), 'utf8');
+    assert.ok(advisorsSrc.includes('<AcademicReview') && advisorsSrc.includes('<DocumentReview'), 'AdminAdvisors must provide AcademicReview & DocumentReview for all students');
+
+    const placementSrc = fs.readFileSync(path.join(repoRoot, 'client/src/pages/AdminPlacementDashboard.jsx'), 'utf8');
+    assert.ok(placementSrc.includes('Minimum CGPA (10-point scale)'), 'Scholarship threshold label must explicitly indicate 10-point scale');
+  });
+});

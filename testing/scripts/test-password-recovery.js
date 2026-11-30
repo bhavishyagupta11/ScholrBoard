@@ -1,3 +1,4 @@
+import { validateIntegrationTestDatabaseUri } from '../../server/tests/helpers/testDatabaseGuard.js';
 /**
  * test-password-recovery.js
  * Comprehensive automated verification for ScholrBoard password recovery.
@@ -5,15 +6,13 @@
 import dns from 'dns';
 dns.setDefaultResultOrder('ipv4first');
 
-import dotenv from 'dotenv';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import mongoose from 'mongoose';
 import crypto from 'crypto';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 import '../../server/config/env.js';
-import connectDB from '../../server/config/db.js';
+import mongoose from '../../server/node_modules/mongoose/index.js';
 import User from '../../server/models/User.js';
 import { forgotPassword, resetPassword } from '../../server/controllers/authController.js';
 
@@ -52,12 +51,15 @@ async function runTests() {
   console.log('   SCHOLRBOARD PASSWORD RECOVERY VERIFICATION SUITE   ');
   console.log('======================================================\n');
 
-  await connectDB();
+  const uri = process.env.MONGODB_URI_TEST;
+  validateIntegrationTestDatabaseUri(uri);
+  if (process.env.RESEND_API_KEY || process.env.SMTP_PASS) throw new Error('Disable outbound email credentials for isolated reset tests');
+  await mongoose.connect(uri);
   console.log(`Connected to MongoDB. readyState: ${mongoose.connection.readyState}\n`);
 
-  const testStudentEmail = `test.student.${Date.now()}@college.edu`;
-  const testFacultyEmail = `test.faculty.${Date.now()}@college.edu`;
-  const testAdminEmail = `test.admin.${Date.now()}@college.edu`;
+  const testStudentEmail = `test.student.${Date.now()}@example.invalid`;
+  const testFacultyEmail = `test.faculty.${Date.now()}@example.invalid`;
+  const testAdminEmail = `test.admin.${Date.now()}@example.invalid`;
   const initialPassword = 'InitialPass123!';
 
   let testStudent, testFaculty, testAdmin;
@@ -103,7 +105,7 @@ async function runTests() {
     console.log('\n[2] Testing Anti-Enumeration');
     {
       const { req, res } = mockReqRes({
-        email: 'doesnotexist999@college.edu',
+        email: 'doesnotexist999@example.invalid',
         portalRole: 'student',
       });
       await forgotPassword(req, res);

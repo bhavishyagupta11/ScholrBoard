@@ -11,6 +11,9 @@
  *   POST   /api/profile/me/skills   → add/remove a skill
  *   PUT    /api/profile/me/coding   → update coding platform stats
  */
+import { academicFields, academicUpdate } from '../services/academicPolicy.js';
+import { mayReviewStudent } from '../services/studentAccess.js';
+import { withTransaction } from '../utils/withTransaction.js';
 import Profile from '../models/Profile.js';
 import User from '../models/User.js';
 import GpaScaleAuditLog from '../models/GpaScaleAuditLog.js';
@@ -102,8 +105,7 @@ export const getProfileByUserId = async (req, res) => {
     if (req.user.role === 'faculty') {
       const targetUser = profileData.userId;
       if (
-        targetUser.role !== 'student' ||
-        (targetUser.department && targetUser.department !== req.user.department && String(targetUser.advisorId) !== String(req.user._id))
+        !mayReviewStudent(req.user, targetUser)
       ) {
         return res.status(403).json({
           success: false,
@@ -151,6 +153,9 @@ export const updateMyProfile = async (req, res) => {
     if (gender               !== undefined) updates.gender               = gender;
     if (gpa                  !== undefined) updates.gpa                  = gpa === '' || gpa == null ? null : gpa;
     if (attendanceOverall    !== undefined) updates.attendanceOverall    = attendanceOverall === '' || attendanceOverall == null ? null : attendanceOverall;
+    for (const field of ['gpaScale', 'graduationYear']) {
+      if (req.body[field] !== undefined) updates[field] = req.body[field];
+    }
     if (skills               !== undefined) updates.skills               = skills;
     if (interests            !== undefined) updates.interests            = interests;
     if (careerGoal           !== undefined) updates.careerGoal           = careerGoal;
@@ -159,13 +164,12 @@ export const updateMyProfile = async (req, res) => {
     if (socialLinks          !== undefined) updates.socialLinks          = socialLinks;
     if (projects             !== undefined) updates.projects             = projects;
     if (education            !== undefined) updates.education            = education;
-    if (certifications       !== undefined) updates.certifications       = certifications;
+    if (certifications !== undefined) return res.status(400).json({ success: false, message: 'Use the individual certificate actions' });
 
-    const profile = await Profile.findOneAndUpdate(
-      { userId: req.user._id },
-      { $set: updates },
-      { new: true, runValidators: true, upsert: true }
-    ).populate('userId', 'name email role department semester studentId facultyId avatar verified');
+    const profile = await withTransaction(async session => Profile.findOneAndUpdate(
+      { userId: req.user._id }, await academicUpdate(req.user._id, updates, session),
+      { new: true, runValidators: true, upsert: true, session }
+    ).populate('userId', 'name email role department semester studentId facultyId avatar verified'));
 
     let profileData = profile.toObject();
     if (req.user.role === 'faculty') {
@@ -253,29 +257,38 @@ export const updateCodingStats = async (req, res) => {
   }
 };
 
-// ─── DELETE a certification from the user's profile ──────────────────────────
-export const deleteCertification = async (req, res) => {
+export async function verifyAcademics(req, res, next) {
   try {
-    const { certId } = req.params;
-
-    const profile = await Profile.findOneAndUpdate(
-      { userId: req.user._id },
-      { $pull: { certifications: { _id: certId } } },
-      { new: true }
-    );
-
-    if (!profile) {
-      return res.status(404).json({ success: false, message: 'Profile not found' });
+    if (req.user.role === 'faculty' && req.user.facultyLevel === 'coordinator') {
+      return res.status(403).json({ success: false, message: 'Assigned advisor or admin required' });
     }
+    const student = await User.findById(req.params.userId).select('role advisorId department');
+    if (!student) {
+      if (req.user.role === 'admin') {
+        return res.status(404).json({ success: false, message: 'Student not found' });
+      }
+      return res.status(403).json({ success: false, message: 'Assigned advisor or admin required' });
+    }
+    if (!mayReviewStudent(req.user, student)) {
+      return res.status(403).json({ success: false, message: 'Assigned advisor or admin required' });
+    }
+    const rawValues = req.body?.values;
+    const isPlainValues = Boolean(rawValues && typeof rawValues === 'object' && !Array.isArray(rawValues));
+    const entries = isPlainValues ? Object.entries(rawValues) : [];
+    if (!entries.length || entries.some(([k, v]) => !academicFields.includes(k) || !Number.isFinite(v))) {
+      return res.status(400).json({ success: false, message: 'Supply the academic values checked against institutional records' });
+    }
+    const filter = { userId: student._id }, update = {}, verifiedAt = new Date();
+    for (const [field, value] of entries) {
+      filter[field] = value;
+      update['academicVerification.' + field] = { value, verifiedBy: req.user._id, verifiedAt };
+    }
+    const result = await Profile.updateOne(filter, { $set: update }, { runValidators: true });
+    if (!result.matchedCount) return res.status(409).json({ success: false, message: 'Academic values changed. Reload before verification.' });
+    res.json({ success: true, verifiedAt });
+  } catch (error) { next(error); }
+}
 
-    return res.json({ success: true, message: 'Certificate removed', certifications: profile.certifications });
-  } catch (error) {
-    console.error('deleteCertification error:', error);
-    return res.status(500).json({ success: false, message: 'Failed to delete certificate' });
-  }
-};
-
-// ─── ADMIN: UPDATE student's gpaScale with audit logging (V13 Part 21 & Phase 1) ──
 export const updateGpaScale = async (req, res) => {
   try {
     const { userId } = req.params;
@@ -289,23 +302,17 @@ export const updateGpaScale = async (req, res) => {
       });
     }
 
-    const profile = await Profile.findOne({ userId });
-    if (!profile) {
-      return res.status(404).json({ success: false, message: 'Student profile not found' });
-    }
-
-    const oldValue = profile.gpaScale ?? 10.0;
-    profile.gpaScale = scaleNum;
-    await profile.save();
-
-    await GpaScaleAuditLog.create({
-      userId: profile.userId,
-      field: 'gpaScale',
-      oldValue,
-      newValue: scaleNum,
-      changedBy: req.user._id,
-      changedAt: new Date(),
-      reason: reason || 'Admin GPA scale update',
+    const oldValue = await withTransaction(async session => {
+      const profile = await Profile.findOne({ userId }).session(session);
+      if (!profile) throw Object.assign(new Error('Student profile not found'), { statusCode: 404 });
+      if (profile.gpa != null && profile.gpa > scaleNum) throw Object.assign(new Error('Submit a GPA within the new scale first'), { statusCode: 400 });
+      const previous = profile.gpaScale ?? 10;
+      if (previous !== scaleNum) profile.set('academicVerification.gpaScale', undefined);
+      profile.gpaScale = scaleNum;
+      await profile.save({ session });
+      await GpaScaleAuditLog.create([{ userId, field: 'gpaScale', oldValue: previous, newValue: scaleNum,
+        changedBy: req.user._id, changedAt: new Date(), reason: reason || 'Admin GPA scale update' }], { session });
+      return previous;
     });
 
     return res.json({
@@ -315,7 +322,8 @@ export const updateGpaScale = async (req, res) => {
       oldValue,
     });
   } catch (error) {
-    console.error('updateGpaScale error:', error);
+    if (error.statusCode) return res.status(error.statusCode).json({ success: false, message: error.message });
+    console.error('updateGpaScale error:', error.name);
     return res.status(500).json({ success: false, message: 'Failed to update GPA scale' });
   }
 };

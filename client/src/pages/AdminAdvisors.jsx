@@ -19,6 +19,9 @@ import {
   RefreshCw
 } from 'lucide-react';
 import CustomSelect from '../components/common/CustomSelect.jsx';
+import profileApi from '../api/profile.api.js';
+import AcademicReview from '../components/AcademicReview.jsx';
+import DocumentReview from '../components/DocumentReview.jsx';
 
 export function AdminAdvisors() {
   const [students, setStudents] = useState([]);
@@ -26,6 +29,10 @@ export function AdminAdvisors() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [successMsg, setSuccessMsg] = useState(null);
+  const [reviewStudent, setReviewStudent] = useState(null);
+  const [reviewProfile, setReviewProfile] = useState(null);
+  const [reviewLoading, setReviewLoading] = useState(false);
+  const [reviewError, setReviewError] = useState(null);
 
   // Filter & Search states
   const [activeTab, setActiveTab] = useState('students'); // 'students' | 'faculty'
@@ -410,18 +417,40 @@ export function AdminAdvisors() {
                           )}
                         </td>
                         <td className="py-4 px-6 text-right">
-                          <select
-                            className="input-dark px-2 py-1 text-xs"
-                            value={s.advisorId || ''}
-                            onChange={(e) => handleAssignAdvisor([s._id], e.target.value)}
-                          >
-                            <option value="">Unassign (None)</option>
-                            {faculty.map(f => (
-                              <option key={f._id} value={f._id}>
-                                {f.name} ({f.department})
-                              </option>
-                            ))}
-                          </select>
+                          <div className="inline-flex items-center justify-end gap-2">
+                            <select
+                              className="input-dark px-2 py-1 text-xs"
+                              value={s.advisorId || ''}
+                              onChange={(e) => handleAssignAdvisor([s._id], e.target.value)}
+                            >
+                              <option value="">Unassign (None)</option>
+                              {faculty.map(f => (
+                                <option key={f._id} value={f._id}>
+                                  {f.name} ({f.department})
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              className="btn btn-outline px-2.5 py-1 text-xs"
+                              onClick={async () => {
+                                setReviewStudent(s);
+                                setReviewProfile(null);
+                                setReviewError(null);
+                                setReviewLoading(true);
+                                try {
+                                  const res = await profileApi.getUserProfile(s._id);
+                                  setReviewProfile(res.profile || null);
+                                } catch (e) {
+                                  setReviewError(e.message || 'Unable to load student academic profile.');
+                                } finally {
+                                  setReviewLoading(false);
+                                }
+                              }}
+                            >
+                              Verify &amp; Docs
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     );
@@ -430,6 +459,44 @@ export function AdminAdvisors() {
               </tbody>
             </table>
           </div>
+
+          {reviewStudent && (
+            <div className="p-6 border-t space-y-4" style={{ borderColor: 'var(--border-color)', background: 'var(--bg-medium)' }}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-lg font-bold" style={{ color: 'var(--text-primary)' }}>
+                    Student Record Review — {reviewStudent.name}
+                  </h2>
+                  <p className="text-xs subtle">
+                    {reviewStudent.email} · {reviewStudent.department || 'No Department'} · ID: {reviewStudent.studentId || 'N/A'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-outline px-3 py-1 text-xs"
+                  onClick={() => {
+                    setReviewStudent(null);
+                    setReviewProfile(null);
+                    setReviewError(null);
+                  }}
+                >
+                  Close Review
+                </button>
+              </div>
+              {reviewLoading && <div className="text-sm subtle">Loading student profile...</div>}
+              {reviewError && <div className="text-sm text-red-400">{reviewError}</div>}
+              {reviewProfile && (
+                <AcademicReview
+                  profile={reviewProfile}
+                  reload={async () => {
+                    const res = await profileApi.getUserProfile(reviewStudent._id);
+                    setReviewProfile(res.profile || null);
+                  }}
+                />
+              )}
+              <DocumentReview userId={reviewStudent._id} />
+            </div>
+          )}
         </div>
       ) : (
         /* Faculty List View */

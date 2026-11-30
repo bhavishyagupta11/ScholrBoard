@@ -11,6 +11,7 @@
  *   - File size limits enforced at middleware level
  *   - Files are private on Cloudinary by default
  */
+import { registerDocumentAsset } from '../services/documentAssets.js';
 import multer from 'multer';
 import { v2 as cloudinary } from 'cloudinary';
 import fs from 'node:fs/promises';
@@ -410,6 +411,7 @@ export const uploadResumeToCloud = async (req, res, next) => {
         ...(isPdf ? { format: 'pdf' } : {}),
       }
     );
+    await registerDocumentAsset(req.file, req.user._id, result);
     req.file.cloudinaryUrl      = result.secure_url;
     req.file.cloudinaryPublicId = result.public_id;
     next();
@@ -464,6 +466,7 @@ export const uploadCertificateToCloud = async (req, res, next) => {
         ...(isPdf && { format: 'pdf' }) 
       }
     );
+    await registerDocumentAsset(req.file, req.user._id, result);
     req.file.cloudinaryUrl      = result.secure_url;
     req.file.cloudinaryPublicId = result.public_id;
     next();

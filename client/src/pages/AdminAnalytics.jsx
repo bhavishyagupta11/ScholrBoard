@@ -26,6 +26,7 @@ export function AdminAnalytics() {
       ['Total Activities', data?.activitySummary?.Total || 0],
       ['Pending Activities', data?.activitySummary?.Pending || 0],
       ['Approved Activities', data?.activitySummary?.Approved || 0],
+      ['Needs Revision Activities', data?.activitySummary?.['Needs Revision'] || 0],
       ['Rejected Activities', data?.activitySummary?.Rejected || 0],
       ['Approval Rate', `${data?.approvalRate || 0}%`],
     ];
@@ -136,8 +137,13 @@ export function AdminAnalytics() {
 
       {/* Activity Breakdown */}
       <div className="card p-6">
-        <h3 className="text-lg font-semibold mb-4" style={{color:'var(--text-primary)'}}>Activity Status Breakdown</h3>
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+          <h3 className="text-lg font-semibold" style={{color:'var(--text-primary)'}}>Activity Status Breakdown</h3>
+          <span className="text-xs subtle">
+            Non-archived Total: <strong style={{ color: 'var(--text-primary)' }}>{data?.activitySummary?.Total ?? 0}</strong>
+          </span>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4">
           <div className="p-4 rounded-lg text-center" style={{ background: 'var(--bg-medium)' }}>
             <div className="text-2xl font-bold text-yellow-400">{data?.activitySummary?.Pending || 0}</div>
             <div className="text-sm subtle mt-1">Pending Review</div>
@@ -145,6 +151,10 @@ export function AdminAnalytics() {
           <div className="p-4 rounded-lg text-center" style={{ background: 'var(--bg-medium)' }}>
             <div className="text-2xl font-bold text-green-400">{data?.activitySummary?.Approved || 0}</div>
             <div className="text-sm subtle mt-1">Approved</div>
+          </div>
+          <div className="p-4 rounded-lg text-center" style={{ background: 'var(--bg-medium)' }}>
+            <div className="text-2xl font-bold text-orange-400">{data?.activitySummary?.['Needs Revision'] || 0}</div>
+            <div className="text-sm subtle mt-1">Needs Revision</div>
           </div>
           <div className="p-4 rounded-lg text-center" style={{ background: 'var(--bg-medium)' }}>
             <div className="text-2xl font-bold text-red-400">{data?.activitySummary?.Rejected || 0}</div>

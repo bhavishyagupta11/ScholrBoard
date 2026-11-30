@@ -2,8 +2,8 @@ import api from './index.js';
 
 export const aiApi = {
   /** Send a chat message and get AI response */
-  chat: (message, conversationId = null, type = 'general') =>
-    api.post('/ai/chat', { message, conversationId, type }),
+  chat: (message, conversationId = null, type = 'general', options = {}) =>
+    api.post('/ai/chat', { message, conversationId, type }, options),
 
   /** Get personalized recommendations */
   getRecommendations: () => api.get('/ai/recommendations'),

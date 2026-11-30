@@ -1,3 +1,5 @@
+import AcademicReview from '../AcademicReview.jsx';
+import DocumentReview from '../DocumentReview.jsx';
 import React, { useState, useEffect, useRef } from 'react';
 import profileApi from '../../api/profile.api.js';
 import DeveloperScoreRing from './DeveloperScoreRing.jsx';
@@ -221,6 +223,8 @@ export function CandidateDetailDrawer({ userId, isOpen, onClose }) {
                 )}
               </div>
 
+              <AcademicReview profile={profile} reload={async () => setProfile((await profileApi.getUserProfile(userId)).profile)} />
+              <DocumentReview userId={userId} />
               {/* Section 2: Academic Metrics */}
               <div className="space-y-3">
                 <h4 className="text-xs font-bold uppercase tracking-wider pb-1.5 flex items-center gap-1.5 border-b" style={{ color: 'var(--text-muted)', borderColor: 'var(--border)' }}>

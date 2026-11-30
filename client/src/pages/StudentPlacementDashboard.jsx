@@ -205,13 +205,60 @@ export function StudentPlacementDashboard() {
               Eligibility Checklist
             </h2>
             <div className="space-y-3 pt-2">
-              <div className="flex items-center justify-between text-sm">
-                <span className="subtle">Current CGPA</span>
-                <span className="font-bold flex items-center gap-1.5">
-                  {cgpa >= 6.0 ? <CheckCircle2 size={14} className="text-green-400" /> : <AlertCircle size={14} className="text-red-400" />}
-                  {cgpa.toFixed(2)} / 10
-                </span>
-              </div>
+              {(() => {
+                const gpaScale = profile?.gpaScale ?? 10;
+                const hasGpa = profile?.gpa != null && Number.isFinite(Number(profile.gpa));
+                const numericGpa = hasGpa ? Number(profile.gpa) : 0;
+                const isGpaGoodRatio = hasGpa && gpaScale > 0 && (numericGpa / gpaScale) >= 0.6;
+                const verifiedFields = [
+                  { key: 'gpa', label: 'GPA' },
+                  { key: 'gpaScale', label: 'GPA Scale' },
+                  { key: 'graduationYear', label: 'Graduation Year' },
+                  { key: 'attendanceOverall', label: 'Attendance (%)' },
+                ];
+                const isFieldVerified = (field) => {
+                  const rec = profile?.academicVerification?.[field];
+                  return Boolean(rec?.verifiedBy && profile?.[field] != null && rec.value === profile[field]);
+                };
+                const unverifiedCount = verifiedFields.filter((f) => !isFieldVerified(f.key)).length;
+                return (
+                  <>
+                    <div className="flex items-center justify-between text-sm">
+                      <span className="subtle">Current GPA</span>
+                      <span className="font-bold flex items-center gap-1.5">
+                        {hasGpa ? (
+                          isGpaGoodRatio ? <CheckCircle2 size={14} className="text-green-400" /> : <AlertCircle size={14} className="text-yellow-400" />
+                        ) : (
+                          <AlertCircle size={14} className="text-red-400" />
+                        )}
+                        {hasGpa ? `${numericGpa.toFixed(2)} / ${gpaScale}` : 'Not set'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between text-sm">
+                      <span className="subtle">Academic Verification</span>
+                      <span className={`text-xs font-semibold px-2 py-0.5 rounded ${
+                        unverifiedCount === 0 ? 'bg-green-500/15 text-green-400' : 'bg-amber-500/15 text-amber-400'
+                      }`}>
+                        {unverifiedCount === 0 ? 'All Fields Verified' : `${verifiedFields.length - unverifiedCount}/${verifiedFields.length} Verified`}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5 text-[11px] pt-1">
+                      {verifiedFields.map(({ key, label }) => {
+                        const ok = isFieldVerified(key);
+                        const hasVal = profile?.[key] != null;
+                        return (
+                          <div key={key} className="flex items-center justify-between px-2 py-1 rounded bg-white/5">
+                            <span className="subtle">{label}</span>
+                            <span className={ok ? 'text-green-400 font-semibold' : 'text-amber-400'}>
+                              {ok ? 'Verified' : hasVal ? 'Pending' : 'Missing'}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </>
+                );
+              })()}
               <div className="flex items-center justify-between text-sm">
                 <span className="subtle">Active Backlogs</span>
                 <span className="font-bold flex items-center gap-1.5">
@@ -243,7 +290,7 @@ export function StudentPlacementDashboard() {
               </div>
             </div>
             <div className="p-3 bg-blue-500/5 rounded-lg border border-blue-500/10 text-xs subtle leading-relaxed mt-2">
-              Prerequisites are updated dynamically by Faculty Advisors. Backlogs and CGPA reflect your current verified academic ledger records.
+              Prerequisites and academic verifications are confirmed by your Faculty Advisor or Admin against institutional records before eligibility checks pass on GPA, graduation year, or attendance-gated drives.
             </div>
           </div>
 

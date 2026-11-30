@@ -41,6 +41,9 @@ const scholarshipApplicationSchema = new mongoose.Schema(
         type: Number,
         default: 0,
       },
+      policyVersion: {
+        type: Number,
+      },
     },
     incomeCertificateUrl: {
       type: String,

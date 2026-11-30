@@ -2,12 +2,17 @@
  * eligibilityService.js — Automated Eligibility Matching Engine
  */
 
+import { academicEligibility } from './academicPolicy.js';
+export const getTenPointGpa = (profile) =>
+  profile?.gpaScale != null && profile.gpaScale !== 10 ? null : profile?.gpa ?? 0;
+
 /**
  * Checks student profile against placement opportunity eligibility rules.
  * Returns { eligible: boolean, reason: string | null }
  */
 export const evaluatePlacementEligibility = (studentUser, studentProfile, opportunity) => {
-  const cgpa = studentProfile.gpa || 0.0;
+  const academic = academicEligibility(studentProfile, opportunity.eligibility);
+  if (!academic.eligible) return academic;
   const semester = studentUser.semester || 1;
   const department = studentUser.department || '';
   const activeBacklogs = studentProfile.backlogs || 0; // default 0 if backlogs field isn't populated
@@ -17,13 +22,10 @@ export const evaluatePlacementEligibility = (studentUser, studentProfile, opport
     minCGPA = 0.0,
     eligibleDepartments = [],
     minSemester = 1,
-    maxActiveBacklogs = 0,
+    maxActiveBacklogs = null,
     minPlacementReadinessScore = null,
   } = opportunity.eligibility;
 
-  if (cgpa < minCGPA) {
-    return { eligible: false, reason: `GPA of ${cgpa.toFixed(2)} is below the minimum required ${minCGPA.toFixed(2)}` };
-  }
 
   if (eligibleDepartments.length > 0) {
     const isDeptMatched = eligibleDepartments.some(
@@ -38,7 +40,7 @@ export const evaluatePlacementEligibility = (studentUser, studentProfile, opport
     return { eligible: false, reason: `Current semester (${semester}) is less than prerequisite semester ${minSemester}` };
   }
 
-  if (activeBacklogs > maxActiveBacklogs) {
+  if (maxActiveBacklogs != null && activeBacklogs > maxActiveBacklogs) {
     return { eligible: false, reason: `Active backlogs (${activeBacklogs}) exceed the allowed maximum (${maxActiveBacklogs})` };
   }
 
@@ -54,7 +56,7 @@ export const evaluatePlacementEligibility = (studentUser, studentProfile, opport
  * Returns { eligible: boolean, reason: string | null }
  */
 export const evaluateScholarshipEligibility = (studentUser, studentProfile, scholarship, annualIncome = 0) => {
-  const cgpa = studentProfile.gpa || 0.0;
+  const cgpa = getTenPointGpa(studentProfile);
   const department = studentUser.department || '';
   const points = studentProfile.achievementPoints || 0;
 
@@ -65,6 +67,7 @@ export const evaluateScholarshipEligibility = (studentUser, studentProfile, scho
     maxAnnualIncome = null,
   } = scholarship.eligibility;
 
+  if (minCGPA > 0 && cgpa == null) return { eligible: false, reason: 'GPA equivalence review required' };
   if (cgpa < minCGPA) {
     return { eligible: false, reason: `GPA of ${cgpa.toFixed(2)} is below the minimum required ${minCGPA.toFixed(2)}` };
   }

@@ -1,3 +1,4 @@
+import { validateIntegrationTestDatabaseUri } from '../tests/helpers/testDatabaseGuard.js';
 import dns from 'dns';
 dns.setDefaultResultOrder('ipv4first');
 
@@ -46,7 +47,8 @@ const isTransientError = (error) => {
 
 const connectDB = async (attempt = 1) => {
   try {
-    const dbUri = process.env.NODE_ENV === 'test' && process.env.MONGODB_URI_TEST
+    if (process.env.NODE_ENV === 'test') validateIntegrationTestDatabaseUri(process.env.MONGODB_URI_TEST);
+    const dbUri = process.env.NODE_ENV === 'test'
       ? process.env.MONGODB_URI_TEST
       : process.env.MONGODB_URI;
 

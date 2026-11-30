@@ -2,15 +2,27 @@
  * AIChatPage.jsx — AI Coach Chat Interface
  */
 import { useState, useEffect, useRef } from 'react';
-import { Send, Bot, User, Loader2, Sparkles, AlertCircle } from 'lucide-react';
+import { Send, Bot, User, Loader2, Sparkles, AlertCircle, RotateCcw } from 'lucide-react';
 import aiApi from '../api/ai.api.js';
 import { useProfile } from '../contexts/ProfileContext.jsx';
 import ReactMarkdown from 'react-markdown';
 
+const QUICK_ACTIONS = [
+  'What skills should I learn next?',
+  'Generate a 3-month roadmap for Full Stack Web Dev.',
+  'Analyze my current GPA and activities.',
+  'How can I improve my resume?',
+];
+
 export function AIChatPage() {
   const { profile } = useProfile();
-  
-  const [messages, setMessages] = useState([]);
+
+  const buildGreetingText = (name) =>
+    `Hello${name ? ` ${name}` : ''}! I am your ScholrMind AI Coach. I can help you analyze your academic progress, recommend activities, suggest learning roadmaps, or provide career advice based on your profile. What would you like to focus on today?`;
+
+  const [messages, setMessages] = useState([
+    { id: 'greeting', role: 'ai', text: buildGreetingText(profile?.name) },
+  ]);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [conversationId, setConversationId] = useState(null);
@@ -18,129 +30,140 @@ export function AIChatPage() {
   const [lastFailedPrompt, setLastFailedPrompt] = useState(null);
 
   const messagesEndRef = useRef(null);
+  const inFlightRef = useRef(false);
+  const abortRef = useRef(null);
+
+  // Only personalize initial greeting without wiping active conversation history on profile re-fetch
+  useEffect(() => {
+    const greetingText = buildGreetingText(profile?.name);
+    setMessages((prev) => {
+      if (prev.length === 0) return [{ id: 'greeting', role: 'ai', text: greetingText }];
+      if (prev.length === 1 && prev[0].id === 'greeting') {
+        return [{ id: 'greeting', role: 'ai', text: greetingText }];
+      }
+      return prev;
+    });
+  }, [profile?.name]);
+
+  useEffect(() => () => abortRef.current?.abort(), []);
 
   useEffect(() => {
-    // Initial greeting based on profile
-    const greeting = {
-      role: 'ai',
-      text: `Hello${profile?.name ? ` ${profile.name}` : ''}! I am your ScholrMind AI Coach. I can help you analyze your academic progress, recommend activities, suggest learning roadmaps, or provide career advice based on your profile. What would you like to focus on today?`
-    };
-    setMessages([greeting]);
-  }, [profile]);
-
-  useEffect(() => {
-    scrollToBottom();
-  }, [messages]);
-
-  const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  };
+  }, [messages, loading]);
 
-  const handleSend = async (e) => {
-    e.preventDefault();
-    if (!input.trim() || loading) return;
+  const submitPrompt = async (rawText, { clearInput = false, isRetry = false } = {}) => {
+    const promptText = String(rawText || '').trim();
+    if (!promptText || inFlightRef.current) return;
 
-    const userMessage = { role: 'user', text: input.trim() };
-    const promptText = userMessage.text;
-    setMessages(prev => [...prev, userMessage]);
-    setInput('');
+    inFlightRef.current = true;
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    if (clearInput) setInput('');
+    if (!isRetry) {
+      setMessages((prev) => [...prev, { id: `user-${Date.now()}`, role: 'user', text: promptText }]);
+    }
+
     setLoading(true);
     setError(null);
     setLastFailedPrompt(null);
 
     try {
-      const res = await aiApi.chat(promptText, conversationId);
-      
+      const res = await aiApi.chat(promptText, conversationId, 'general', { signal: controller.signal });
+      if (controller.signal.aborted) return;
+
       if (res.conversationId && !conversationId) {
         setConversationId(res.conversationId);
       }
 
-      setMessages(prev => [...prev, { role: 'ai', text: res.response, degraded: res.degraded }]);
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `ai-${Date.now()}`,
+          role: 'ai',
+          text: res.response,
+          degraded: Boolean(res.degraded),
+          modelUsed: res.modelUsed,
+        },
+      ]);
       setLastFailedPrompt(null);
     } catch (err) {
+      if (err?.name === 'AbortError' || controller.signal.aborted) return;
       console.error(err);
-      const msg = err?.message || 'Request failed';
-      setError(msg.includes('Conversation not found')
-        ? 'Chat session expired. Starting a new conversation.'
-        : msg || 'Failed to get response from AI. Please try again.');
-      if (msg.includes('Conversation not found')) {
+      const msg = err?.message || 'Failed to get response from AI. Please try again.';
+      const sessionExpired = msg.includes('Conversation not found');
+      setError(sessionExpired ? 'Chat session expired. Retrying will start a new conversation.' : msg);
+      if (sessionExpired) {
         setConversationId(null);
       }
       setLastFailedPrompt(promptText);
-      setMessages(prev => [...prev, { role: 'ai', text: 'Sorry, I could not complete that request. The AI service may be temporarily busy or unconfigured. Please try again.' }]);
     } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
+      inFlightRef.current = false;
       setLoading(false);
     }
+  };
+
+  const handleSend = (e) => {
+    e.preventDefault();
+    submitPrompt(input, { clearInput: true, isRetry: false });
   };
 
   const handleQuickAction = (text) => {
-    setInput(text);
-    sendDirectMessage(text);
-  };
-
-  const sendDirectMessage = async (text) => {
-    if (!text.trim() || loading) return;
-
-    const userMessage = { role: 'user', text: text.trim() };
-    const promptText = userMessage.text;
-    setMessages(prev => [...prev, userMessage]);
-    setLoading(true);
-    setError(null);
-    setLastFailedPrompt(null);
-
-    try {
-      const res = await aiApi.chat(promptText, conversationId);
-      
-      if (res.conversationId && !conversationId) {
-        setConversationId(res.conversationId);
-      }
-
-      setMessages(prev => [...prev, { role: 'ai', text: res.response, degraded: res.degraded }]);
-      setLastFailedPrompt(null);
-    } catch (err) {
-      console.error(err);
-      const msg = err?.message || 'Request failed';
-      setError(msg.includes('Conversation not found')
-        ? 'Chat session expired. Starting a new conversation.'
-        : msg || 'Failed to get response from AI. Please try again.');
-      if (msg.includes('Conversation not found')) {
-        setConversationId(null);
-      }
-      setLastFailedPrompt(promptText);
-      setMessages(prev => [...prev, { role: 'ai', text: 'Sorry, I could not complete that request. The AI service may be temporarily busy or unconfigured. Please try again.' }]);
-    } finally {
-      setLoading(false);
-    }
+    submitPrompt(text, { clearInput: false, isRetry: false });
   };
 
   const handleRetry = () => {
-    if (!lastFailedPrompt || loading) return;
-    const promptToRetry = lastFailedPrompt;
-    setLastFailedPrompt(null);
+    if (!lastFailedPrompt || inFlightRef.current) return;
+    submitPrompt(lastFailedPrompt, { clearInput: false, isRetry: true });
+  };
+
+  const handleNewChat = () => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    inFlightRef.current = false;
+    setLoading(false);
+    setConversationId(null);
     setError(null);
-    sendDirectMessage(promptToRetry);
+    setLastFailedPrompt(null);
+    setMessages([{ id: 'greeting', role: 'ai', text: buildGreetingText(profile?.name) }]);
   };
 
   return (
     <div className="flex flex-col h-[calc(100vh-6rem)] md:h-[calc(100vh-8rem)]">
       {/* Header */}
-      <div className="mb-4">
-        <h1 className="text-3xl font-bold flex items-center gap-2" style={{color:'var(--text-primary)'}}>
-          <Sparkles className="text-blue-500" /> AI Coach
-        </h1>
-        <p className="mt-1" style={{color:'var(--text-secondary)'}}>Personalized academic and career guidance</p>
+      <div className="mb-4 flex items-center justify-between gap-3">
+        <div>
+          <h1 className="text-3xl font-bold flex items-center gap-2" style={{ color: 'var(--text-primary)' }}>
+            <Sparkles className="text-blue-500" /> AI Coach
+          </h1>
+          <p className="mt-1" style={{ color: 'var(--text-secondary)' }}>Personalized academic and career guidance</p>
+        </div>
+        {(conversationId || messages.length > 1) && (
+          <button
+            type="button"
+            onClick={handleNewChat}
+            className="text-xs px-3 py-1.5 rounded-lg border flex items-center gap-1.5 hover:bg-white/5 transition-colors cursor-pointer"
+            style={{ borderColor: 'var(--border-color)', color: 'var(--text-secondary)' }}
+          >
+            <RotateCcw size={14} /> New Chat
+          </button>
+        )}
       </div>
 
       {error && (
-        <div className="flex items-center justify-between p-3 mb-4 rounded-lg text-sm shrink-0" style={{ background: 'rgba(239,68,68,0.15)', color: 'var(--danger-color)', border: '1px solid var(--danger-color)' }}>
+        <div role="alert" className="flex items-center justify-between gap-3 p-3 mb-4 rounded-lg text-sm shrink-0" style={{ background: 'rgba(239,68,68,0.15)', color: 'var(--danger-color)', border: '1px solid var(--danger-color)' }}>
           <div className="flex items-center gap-2">
-            <AlertCircle size={16} /> {error}
+            <AlertCircle size={16} className="shrink-0" /> <span>{error}</span>
           </div>
           {lastFailedPrompt && (
             <button
+              type="button"
               onClick={handleRetry}
               disabled={loading}
-              className="text-xs px-2.5 py-1 rounded font-semibold underline cursor-pointer hover:opacity-80"
+              className="text-xs px-2.5 py-1 rounded font-semibold underline cursor-pointer hover:opacity-80 shrink-0"
               style={{ color: 'var(--danger-color)' }}
             >
               Retry prompt
@@ -154,7 +177,7 @@ export function AIChatPage() {
         {/* Messages */}
         <div className="flex-1 overflow-y-auto p-4 md:p-6 space-y-6 custom-scrollbar">
           {messages.map((msg, idx) => (
-            <div key={idx} className={`flex gap-4 ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
+            <div key={msg.id || idx} className={`flex gap-4 ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
               {msg.role === 'ai' && (
                 <div className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 mt-1" style={{ background: 'var(--primary-blue)', color: '#fff' }}>
                   <Bot size={18} />
@@ -208,16 +231,13 @@ export function AIChatPage() {
         {/* Quick Actions (only show if no user messages yet) */}
         {messages.length === 1 && (
           <div className="p-4 border-t flex flex-wrap gap-2 shrink-0" style={{ borderColor: 'var(--border-color)', background: 'var(--surface-card)' }}>
-            {[
-              "What skills should I learn next?",
-              "Generate a 3-month roadmap for Full Stack Web Dev.",
-              "Analyze my current GPA and activities.",
-              "How can I improve my resume?"
-            ].map(action => (
-              <button 
+            {QUICK_ACTIONS.map(action => (
+              <button
                 key={action}
+                type="button"
                 onClick={() => handleQuickAction(action)}
-                className="text-xs px-3 py-1.5 rounded-full border hover:bg-white/5 transition-colors"
+                disabled={loading}
+                className="text-xs px-3 py-1.5 rounded-full border hover:bg-white/5 transition-colors disabled:opacity-50"
                 style={{ borderColor: 'var(--primary-blue)', color: 'var(--primary-blue)' }}
               >
                 {action}

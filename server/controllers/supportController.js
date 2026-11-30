@@ -1,3 +1,4 @@
+import { emailPattern } from '../utils/emailPattern.js';
 import ContactMessage from '../models/ContactMessage.js';
 import { sendContactNotification } from '../services/emailService.js';
 import { escapeHtml } from '../utils/sanitize.js';
@@ -30,7 +31,7 @@ export const createContactMessage = async (req, res) => {
       });
     }
 
-    const emailRegex = /^\w+([.-]?\w+)*@\w+([.-]?\w+)*(\.\w{2,4})+$/;
+    const emailRegex = emailPattern;
     if (!emailRegex.test(trimmedEmail)) {
       return res.status(400).json({
         success: false,

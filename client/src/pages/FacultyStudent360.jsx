@@ -2,6 +2,7 @@
  * FacultyStudent360.jsx — Real dynamic student tracking
  */
 import { useState, useEffect } from 'react';
+import AcademicReview from '../components/AcademicReview.jsx';
 import usersApi from '../api/users.api.js';
 import profileApi from '../api/profile.api.js';
 import { AlertCircle, Search } from 'lucide-react';
@@ -138,6 +139,7 @@ export function FacultyStudent360() {
               <div className="card p-6 text-center text-sm subtle">Profile not fully setup by student yet.</div>
             ) : (
               <>
+                {studentProfile && <AcademicReview profile={studentProfile} reload={() => handleSelectStudent(selectedStudent)} />}
                 {activeTab === 'overview' && (
                   <div className="space-y-6">
                     <div className="grid grid-cols-1 md:grid-cols-3 gap-4">

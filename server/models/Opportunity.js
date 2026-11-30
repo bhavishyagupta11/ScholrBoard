@@ -43,7 +43,7 @@ const opportunitySchema = new mongoose.Schema(
     eligibility: {
       minCGPA: {
         type: Number,
-        default: 0.0,
+        default: null,
         min: 0.0,
         max: 10.0,
       },
@@ -60,13 +60,18 @@ const opportunitySchema = new mongoose.Schema(
         min: 1,
         max: 8,
       },
+      minAttendance: { type: Number, min: 0, max: 100, default: null },
+      gpaScale: { type: Number, min: 0.1, max: 10, default: 10 },
+      gpaThresholds: [{ _id: false, scale: { type: Number, required: true, min: 0.1, max: 10 }, minimum: {
+        type: Number, required: true, min: 0, validate: function (v) { return v <= this.scale; },
+      } }],
       passingYear: {
         type: Number,
-        required: [true, 'Eligible passing year is required'],
+        default: null, min: 1900, max: 2200, validate: value => value == null || Number.isInteger(value),
       },
       maxActiveBacklogs: {
         type: Number,
-        default: 0,
+        default: null,
         min: 0,
       },
       minPlacementReadinessScore: {
@@ -104,5 +109,14 @@ const opportunitySchema = new mongoose.Schema(
 opportunitySchema.index({ status: 1, deadline: 1 });
 opportunitySchema.index({ company: 'text', title: 'text' });
 
+opportunitySchema.pre('validate', function () {
+  const rules = this.eligibility;
+  if (!rules) return;
+  if (rules.minCGPA != null && rules.minCGPA > rules.gpaScale) this.invalidate('eligibility.minCGPA', 'Minimum GPA exceeds the threshold scale');
+  const scales = (rules.gpaThresholds || []).map(t => t.scale);
+  if (new Set(scales).size !== scales.length || (rules.minCGPA != null && scales.includes(rules.gpaScale))) {
+    this.invalidate('eligibility.gpaThresholds', 'Specify one threshold per GPA scale');
+  }
+});
 const Opportunity = mongoose.model('Opportunity', opportunitySchema);
 export default Opportunity;

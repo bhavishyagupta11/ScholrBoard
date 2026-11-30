@@ -219,6 +219,7 @@ export const applyToScholarship = async (req, res) => {
       department: req.user.department || '',
       achievementPoints: studentProfile.achievementPoints || 0,
       annualIncome: Number(annualIncome),
+      policyVersion: 2,
     };
 
     const application = await withTransaction(async (session) => {
@@ -267,7 +268,13 @@ export const getScholarshipApplications = async (req, res) => {
       .populate('studentId', 'name studentId department semester email')
       .sort({ appliedAt: -1 });
 
-    return res.json({ success: true, applications: list });
+    return res.json({
+      success: true,
+      applications: list.map((app) => ({
+        ...(app.toObject ? app.toObject() : app),
+        eligibilityReviewRequired: app.eligibilitySnapshot?.policyVersion !== 2,
+      })),
+    });
   } catch (error) {
     console.error('getScholarshipApplications error:', error);
     return res.status(500).json({ success: false, message: 'Failed to fetch scholarship applications' });
@@ -351,7 +358,13 @@ export const getMyScholarshipHistory = async (req, res) => {
       .populate('scholarshipId', 'title provider amount deadline status')
       .sort({ appliedAt: -1 });
 
-    return res.json({ success: true, applications: list });
+    return res.json({
+      success: true,
+      applications: list.map((app) => ({
+        ...(app.toObject ? app.toObject() : app),
+        eligibilityReviewRequired: app.eligibilitySnapshot?.policyVersion !== 2,
+      })),
+    });
   } catch (error) {
     console.error('getMyScholarshipHistory error:', error);
     return res.status(500).json({ success: false, message: 'Failed to fetch scholarship history' });

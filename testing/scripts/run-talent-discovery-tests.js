@@ -1,12 +1,11 @@
+import { validateIntegrationTestDatabaseUri } from '../../server/tests/helpers/testDatabaseGuard.js';
 import dns from 'dns';
 dns.setDefaultResultOrder('ipv4first');
 
-import dotenv from 'dotenv';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-dotenv.config({ path: path.join(__dirname, '../../server/.env') });
 
 const { default: mongoose } = await import('../../server/node_modules/mongoose/index.js');
 const { default: User } = await import('../../server/models/User.js');
@@ -40,11 +39,12 @@ const assert = (expr, msg) => {
 
 async function runTests() {
   const mongoUri = process.env.MONGODB_URI_TEST;
+  validateIntegrationTestDatabaseUri(mongoUri);
   await mongoose.connect(mongoUri);
   const dbName = mongoose.connection.db.databaseName;
-  if (dbName !== 'scholrboard_test') {
+  if (dbName !== validateIntegrationTestDatabaseUri(process.env.MONGODB_URI_TEST)) {
     await mongoose.disconnect();
-    throw new Error('CRITICAL SAFETY ERROR: Execution is only allowed on the test database "scholrboard_test". Currently connected to: "' + dbName + '". Execution aborted!');
+    throw new Error('CRITICAL SAFETY ERROR: Execution is only allowed on the test selected disposable database. Currently connected to: "' + dbName + '". Execution aborted!');
   }
 
   console.log('Connected to database for testing.');

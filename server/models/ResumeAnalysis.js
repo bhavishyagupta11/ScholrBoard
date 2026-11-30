@@ -40,6 +40,7 @@ const resumeAnalysisSchema = new mongoose.Schema(
     },
 
     // --- The uploaded file ---
+    providerAssetId: { type: String, index: true },
     fileUrl: {
       type: String,
       required: [true, 'Resume file URL is required'],

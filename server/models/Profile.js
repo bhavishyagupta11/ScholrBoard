@@ -41,6 +41,7 @@ const educationSchema = new mongoose.Schema({
 }, { _id: true });
 
 const certificationSchema = new mongoose.Schema({
+  providerAssetId: String,
   title:        { type: String, required: true, trim: true },
   issuedBy:     { type: String, trim: true },
   issuedDate:   { type: Date },
@@ -388,6 +389,10 @@ const profileSchema = new mongoose.Schema(
       default: null,
     },
 
+    graduationYear: { type: Number, min: 1900, max: 2200, validate: value => value == null || Number.isInteger(value), default: null },
+    academicVerification: Object.fromEntries(['graduationYear', 'gpa', 'gpaScale', 'attendanceOverall'].map(field => [
+      field, { value: Number, verifiedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' }, verifiedAt: Date },
+    ])),
     // --- Academic details (for students) ---
     gpa: {
       type: Number,

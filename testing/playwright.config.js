@@ -3,6 +3,8 @@ import { defineConfig, devices } from '@playwright/test';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { validateIntegrationTestDatabaseUri } from '../server/tests/helpers/testDatabaseGuard.js';
+validateIntegrationTestDatabaseUri(process.env.MONGODB_URI_TEST);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig({

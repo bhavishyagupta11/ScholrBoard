@@ -31,7 +31,6 @@ import {
 
 import {
   validateIntegrationTestDatabaseUri,
-  sanitizeMongoUri,
 } from '../helpers/testDatabaseGuard.js';
 
 dotenv.config();
