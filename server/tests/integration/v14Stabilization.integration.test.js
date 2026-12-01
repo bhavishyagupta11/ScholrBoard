@@ -467,7 +467,7 @@ describe('V14 Stabilization Integration Suite (Replica Set Transactions)', () =>
     }
   });
 
-  it('Direct HTTP scholarship matching & submission enforces 10-pt GPA scale and distinguishes unverified (policyVersion 1) vs verified (policyVersion 2) GPA snapshots', async () => {
+  it('Direct HTTP scholarship matching & submission enforces strict GPA verification, preserves scales, allows non-GPA scholarships unverified, and flags historical records', async () => {
     const prevJwt = process.env.JWT_SECRET;
     process.env.JWT_SECRET = randomBytes(48).toString('hex');
     const studentToken = jwt.sign({ _id: String(student._id), role: 'student' }, process.env.JWT_SECRET);
@@ -487,61 +487,114 @@ describe('V14 Stabilization Integration Suite (Replica Set Transactions)', () =>
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...(opts.headers || {}) },
       });
 
-    let sch = null;
+    let schTenPt = null;
+    let schScaled = null;
+    let schOpen = null;
     try {
       const depts = Array.from(new Set([student.department || 'BT', otherStudent.department || 'BT']));
-      sch = await Scholarship.create({
-        title: 'V14 Scale & Attestation Scholarship',
-        provider: 'QA Foundation',
-        amount: 50000,
-        description: 'Scholarship scale and verification check',
-        deadline: new Date(Date.now() + 7 * 86400000),
-        status: 'Published',
-        postedBy: admin._id,
-        eligibility: { minCGPA: 7.5, eligibleDepartments: depts, minAchievementPoints: 0 },
-      });
+      [schTenPt, schScaled, schOpen] = await Scholarship.create([
+        {
+          title: 'V14 Strict 10-pt Scholarship',
+          provider: 'QA Foundation',
+          amount: 50000,
+          description: 'Strict verified GPA check',
+          deadline: new Date(Date.now() + 7 * 86400000),
+          status: 'Published',
+          postedBy: admin._id,
+          eligibility: { minCGPA: 7.5, gpaScale: 10, eligibleDepartments: depts, minAchievementPoints: 0 },
+        },
+        {
+          title: 'V14 Multi-Scale Scholarship',
+          provider: 'QA Foundation',
+          amount: 40000,
+          description: 'Explicit 4-point threshold scholarship',
+          deadline: new Date(Date.now() + 7 * 86400000),
+          status: 'Published',
+          postedBy: admin._id,
+          eligibility: { minCGPA: 7.5, gpaScale: 10, gpaThresholds: [{ scale: 4, minimum: 3.5 }], eligibleDepartments: depts, minAchievementPoints: 0 },
+        },
+        {
+          title: 'V14 Open Non-GPA Scholarship',
+          provider: 'QA Foundation',
+          amount: 15000,
+          description: 'Zero minCGPA needs-based scholarship',
+          deadline: new Date(Date.now() + 7 * 86400000),
+          status: 'Published',
+          postedBy: admin._id,
+          eligibility: { minCGPA: 0, eligibleDepartments: depts, minAchievementPoints: 0 },
+        },
+      ]);
 
-      // 1. 4.0-scale student rejected explicitly with GPA_EQUIVALENCE_REVIEW
-      await Profile.findOneAndUpdate(
-        { userId: student._id },
-        { $set: { gpa: 3.9, gpaScale: 4, academicVerification: {} } },
-        { upsert: true }
-      );
-      const m4 = await (await authed(studentToken, '/api/scholarships/matching?annualIncome=200000')).json();
-      const s4 = m4.scholarships.find((item) => String(item._id) === String(sch._id));
-      assert.equal(s4.isEligible, false);
-      assert.equal(s4.eligibilityCode, 'GPA_EQUIVALENCE_REVIEW');
-      const apply4 = await authed(studentToken, `/api/scholarships/${sch._id}/apply`, {
-        method: 'POST',
-        body: JSON.stringify({ annualIncome: 200000 }),
-      });
-      assert.equal(apply4.status, 400);
-      assert.equal((await apply4.json()).code, 'GPA_EQUIVALENCE_REVIEW');
-      assert.equal(await ScholarshipApplication.countDocuments({ scholarshipId: sch._id }), 0);
-
-      // 2. Unverified 10-point GPA flags attestationPending + stores gpaScale: 10 & policyVersion: 1
+      // 1. Unverified 10-pt student blocked on minCGPA > 0 (matching & apply) yet allowed on minCGPA === 0
       await Profile.findOneAndUpdate(
         { userId: student._id },
         { $set: { gpa: 8.8, gpaScale: 10, academicVerification: {} } },
         { upsert: true }
       );
       const mUnver = await (await authed(studentToken, '/api/scholarships/matching?annualIncome=200000')).json();
-      const sUnver = mUnver.scholarships.find((item) => String(item._id) === String(sch._id));
-      assert.equal(sUnver.isEligible, true);
-      assert.equal(sUnver.attestationPending, true);
-      assert.deepEqual(sUnver.pendingVerificationFields, ['gpa', 'gpaScale']);
+      const sGatedUnver = mUnver.scholarships.find((item) => String(item._id) === String(schTenPt._id));
+      const sOpenUnver = mUnver.scholarships.find((item) => String(item._id) === String(schOpen._id));
+      assert.equal(sGatedUnver.isEligible, false);
+      assert.equal(sGatedUnver.eligibilityCode, 'VERIFICATION_REQUIRED');
+      assert.deepEqual(sGatedUnver.pendingVerificationFields, ['gpa', 'gpaScale']);
+      assert.equal(sOpenUnver.isEligible, true);
 
-      const applyUnver = await authed(studentToken, `/api/scholarships/${sch._id}/apply`, {
+      const applyUnver = await authed(studentToken, `/api/scholarships/${schTenPt._id}/apply`, {
         method: 'POST',
         body: JSON.stringify({ annualIncome: 200000 }),
       });
-      assert.equal(applyUnver.status, 201);
-      const unverBody = await applyUnver.json();
-      assert.equal(unverBody.application.eligibilitySnapshot.gpaScale, 10);
-      assert.equal(unverBody.application.eligibilitySnapshot.policyVersion, 1);
+      assert.equal(applyUnver.status, 400);
+      assert.equal((await applyUnver.json()).code, 'VERIFICATION_REQUIRED');
+      assert.equal(await ScholarshipApplication.countDocuments({ scholarshipId: schTenPt._id }), 0);
 
-      // 3. Verified 10-point GPA passes without attestationPending + stores gpaScale: 10 & policyVersion: 2
+      const applyOpen = await authed(studentToken, `/api/scholarships/${schOpen._id}/apply`, {
+        method: 'POST',
+        body: JSON.stringify({ annualIncome: 200000 }),
+      });
+      assert.equal(applyOpen.status, 201);
+
+      // 2. Verified 4.0-scale student rejected on 10-pt-only scholarship (GPA_EQUIVALENCE_REVIEW),
+      //    yet accepted on explicit 4.0-threshold scholarship preserving gpaScale: 4
       const verifiedAt = new Date();
+      await Profile.findOneAndUpdate(
+        { userId: student._id },
+        {
+          $set: {
+            gpa: 3.9,
+            gpaScale: 4,
+            academicVerification: {
+              gpa: { value: 3.9, verifiedBy: admin._id, verifiedAt },
+              gpaScale: { value: 4, verifiedBy: admin._id, verifiedAt },
+            },
+          },
+        },
+        { upsert: true }
+      );
+      const m4 = await (await authed(studentToken, '/api/scholarships/matching?annualIncome=200000')).json();
+      const s4Ten = m4.scholarships.find((item) => String(item._id) === String(schTenPt._id));
+      const s4Scaled = m4.scholarships.find((item) => String(item._id) === String(schScaled._id));
+      assert.equal(s4Ten.isEligible, false);
+      assert.equal(s4Ten.eligibilityCode, 'GPA_EQUIVALENCE_REVIEW');
+      assert.equal(s4Scaled.isEligible, true);
+
+      const apply4Ten = await authed(studentToken, `/api/scholarships/${schTenPt._id}/apply`, {
+        method: 'POST',
+        body: JSON.stringify({ annualIncome: 200000 }),
+      });
+      assert.equal(apply4Ten.status, 400);
+      assert.equal((await apply4Ten.json()).code, 'GPA_EQUIVALENCE_REVIEW');
+
+      const apply4Scaled = await authed(studentToken, `/api/scholarships/${schScaled._id}/apply`, {
+        method: 'POST',
+        body: JSON.stringify({ annualIncome: 200000 }),
+      });
+      assert.equal(apply4Scaled.status, 201);
+      const scaledBody = await apply4Scaled.json();
+      assert.equal(scaledBody.application.eligibilitySnapshot.cgpa, 3.9);
+      assert.equal(scaledBody.application.eligibilitySnapshot.gpaScale, 4);
+      assert.equal(scaledBody.application.eligibilitySnapshot.policyVersion, 2);
+
+      // 3. Verified 10-point student passes strict check + stores gpaScale: 10 & policyVersion: 2
       await Profile.findOneAndUpdate(
         { userId: otherStudent._id },
         {
@@ -556,13 +609,7 @@ describe('V14 Stabilization Integration Suite (Replica Set Transactions)', () =>
         },
         { upsert: true }
       );
-      const mVer = await (await authed(otherToken, '/api/scholarships/matching?annualIncome=200000')).json();
-      const sVer = mVer.scholarships.find((item) => String(item._id) === String(sch._id));
-      assert.equal(sVer.isEligible, true);
-      assert.equal(sVer.attestationPending, false);
-      assert.deepEqual(sVer.pendingVerificationFields, []);
-
-      const applyVer = await authed(otherToken, `/api/scholarships/${sch._id}/apply`, {
+      const applyVer = await authed(otherToken, `/api/scholarships/${schTenPt._id}/apply`, {
         method: 'POST',
         body: JSON.stringify({ annualIncome: 200000 }),
       });
@@ -571,19 +618,36 @@ describe('V14 Stabilization Integration Suite (Replica Set Transactions)', () =>
       assert.equal(verBody.application.eligibilitySnapshot.gpaScale, 10);
       assert.equal(verBody.application.eligibilitySnapshot.policyVersion, 2);
 
-      // 4. Admin application list exposes eligibilityReviewRequired strictly on unverified snapshot
-      const adminList = await (await authed(adminToken, `/api/scholarships/scholarship/${sch._id}`)).json();
+      // 4. Historical records (policyVersion missing / 1) remain preserved & flagged eligibilityReviewRequired: true
+      await ScholarshipApplication.create({
+        scholarshipId: schTenPt._id,
+        studentId: student._id,
+        status: 'Applied',
+        eligibilitySnapshot: {
+          cgpa: 8.4,
+          gpaScale: 10,
+          department: student.department || 'BT',
+          achievementPoints: 0,
+          annualIncome: 150000,
+          policyVersion: 1,
+        },
+      });
+      const adminList = await (await authed(adminToken, `/api/scholarships/scholarship/${schTenPt._id}`)).json();
       assert.equal(adminList.applications.length, 2);
-      const unverifiedApp = adminList.applications.find((a) => String(a.studentId?._id) === String(student._id));
+      const historicalApp = adminList.applications.find((a) => String(a.studentId?._id) === String(student._id));
       const verifiedApp = adminList.applications.find((a) => String(a.studentId?._id) === String(otherStudent._id));
-      assert.equal(unverifiedApp.eligibilityReviewRequired, true);
-      assert.equal(unverifiedApp.eligibilitySnapshot.gpaScale, 10);
+      assert.equal(historicalApp.status, 'Applied');
+      assert.equal(historicalApp.eligibilityReviewRequired, true);
       assert.equal(verifiedApp.eligibilityReviewRequired, false);
-      assert.equal(verifiedApp.eligibilitySnapshot.gpaScale, 10);
+
+      const studentHist = await (await authed(studentToken, '/api/scholarships/my')).json();
+      const myHistLegacy = studentHist.applications.find((h) => String(h.scholarshipId?._id) === String(schTenPt._id));
+      assert.equal(myHistLegacy.eligibilityReviewRequired, true);
     } finally {
-      if (sch) {
-        await ScholarshipApplication.deleteMany({ scholarshipId: sch._id });
-        await Scholarship.deleteOne({ _id: sch._id });
+      const schIds = [schTenPt?._id, schScaled?._id, schOpen?._id].filter(Boolean);
+      if (schIds.length) {
+        await ScholarshipApplication.deleteMany({ scholarshipId: { $in: schIds } });
+        await Scholarship.deleteMany({ _id: { $in: schIds } });
       }
       if (prevJwt !== undefined) process.env.JWT_SECRET = prevJwt;
       else delete process.env.JWT_SECRET;

@@ -9,13 +9,15 @@
  *   node testing/scripts/with-disposable-replica.mjs --kind=e2e -- npx playwright test
  */
 import crypto from 'node:crypto';
+import dns from 'node:dns';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import tls from 'node:tls';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../..');
@@ -106,6 +108,65 @@ async function initReplicaSet(port, setName) {
   }
 }
 
+async function probeStrictTlsAddress(host, address, timeoutMs = 2500) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (ok) => {
+      if (settled) return;
+      settled = true;
+      resolve(ok);
+    };
+    const sock = tls.connect(
+      { host: address, port: 443, servername: host, rejectUnauthorized: true, timeout: timeoutMs },
+      () => {
+        const ok = Boolean(sock.authorized);
+        sock.destroy();
+        done(ok);
+      }
+    );
+    sock.once('error', () => {
+      sock.destroy();
+      done(false);
+    });
+    sock.once('timeout', () => {
+      sock.destroy();
+      done(false);
+    });
+  });
+}
+
+async function resolveTestHostNetworkOverrides() {
+  const hosts = ['api.cloudinary.com', 'res.cloudinary.com', 'generativelanguage.googleapis.com'];
+  const overrides = {};
+  for (const host of hosts) {
+    let addrs = [];
+    try {
+      addrs = await dns.promises.lookup(host, { all: true });
+    } catch {
+      continue;
+    }
+    if (addrs.length === 0) continue;
+    const checks = await Promise.all(
+      addrs.map(async (entry) => ({
+        address: entry.address,
+        family: entry.family,
+        ok: entry.address.startsWith('64:ff9b:')
+          ? false
+          : await probeStrictTlsAddress(host, entry.address),
+      }))
+    );
+    const hasFailedOrNat64 = checks.some((c) => !c.ok);
+    const healthy = checks
+      .filter((c) => c.ok)
+      .sort((a, b) => (a.family === b.family ? 0 : a.family === 4 ? -1 : 1))
+      .map(({ address, family }) => ({ address, family }));
+    if (hasFailedOrNat64 && healthy.length > 0) {
+      overrides[host] = healthy;
+    }
+  }
+  return overrides;
+}
+
 async function main() {
   const { kind, cmdArgs } = parseArgs(process.argv.slice(2));
   const runId = ('v14' + crypto.randomBytes(6).toString('hex')).slice(0, 16);
@@ -134,8 +195,20 @@ async function main() {
     await waitForPort(port, 15000);
     await initReplicaSet(port, setName);
 
+    const networkOverrides = kind === 'e2e' ? await resolveTestHostNetworkOverrides() : {};
+    let nodeOptions = process.env.NODE_OPTIONS || '';
+    if (Object.keys(networkOverrides).length > 0) {
+      const preloadHref = pathToFileURL(path.join(__dirname, 'test-host-network-preload.mjs')).href;
+      nodeOptions = `${nodeOptions} --import=${preloadHref}`.trim();
+      console.log('[disposable-replica] Scoped verified-TLS test DNS routes:', Object.keys(networkOverrides).join(', '));
+    }
+
     const env = {
       ...process.env,
+      ...(nodeOptions ? { NODE_OPTIONS: nodeOptions } : {}),
+      ...(Object.keys(networkOverrides).length > 0
+        ? { SCHOLR_TEST_HOST_VERIFIED_DNS: JSON.stringify(networkOverrides) }
+        : {}),
       NODE_ENV: 'test',
       SCHOLR_TEST_RUN_ID: runId,
       MONGODB_URI: uri,

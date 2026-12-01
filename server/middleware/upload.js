@@ -134,6 +134,7 @@ export const uploadToCloudinary = (buffer, folder, options = {}) => {
       {
         folder,
         resource_type: 'auto',
+        disable_promises: true,
         ...options,
       },
       (error, result) => {

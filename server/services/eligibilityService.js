@@ -61,37 +61,52 @@ export const evaluatePlacementEligibility = (studentUser, studentProfile, opport
  * Returns { eligible: boolean, reason: string | null }
  */
 export const evaluateScholarshipEligibility = (studentUser, studentProfile, scholarship, annualIncome = 0) => {
-  const cgpa = getTenPointGpa(studentProfile);
   const department = studentUser.department || '';
   const points = studentProfile?.achievementPoints || 0;
 
   const {
     minCGPA = 0.0,
+    gpaScale = 10,
+    gpaThresholds = [],
     eligibleDepartments = [],
     minAchievementPoints = 0,
     maxAnnualIncome = null,
-  } = scholarship.eligibility;
+  } = scholarship.eligibility || {};
 
-  const hasVerifiedGpa = isVerified(studentProfile, 'gpa') && isVerified(studentProfile, 'gpaScale');
-  const attestationPending = minCGPA > 0 && !hasVerifiedGpa;
+  const requiresGpa = (minCGPA != null && Number(minCGPA) > 0) || (Array.isArray(gpaThresholds) && gpaThresholds.length > 0);
 
-  if (minCGPA > 0) {
-    if (studentProfile?.gpaScale != null && studentProfile.gpaScale !== 10) {
+  if (requiresGpa) {
+    const pendingVerificationFields = [
+      ...(!isVerified(studentProfile, 'gpa') ? ['gpa'] : []),
+      ...(!isVerified(studentProfile, 'gpaScale') ? ['gpaScale'] : []),
+    ];
+    if (pendingVerificationFields.length > 0) {
+      return {
+        eligible: false,
+        code: 'VERIFICATION_REQUIRED',
+        reason: 'Verification required: GPA and scale',
+        pendingVerificationFields,
+      };
+    }
+
+    const studentScale = studentProfile.gpaScale;
+    const alternative = Array.isArray(gpaThresholds)
+      ? gpaThresholds.find((item) => item.scale === studentScale)
+      : null;
+    const ruleScale = gpaScale ?? 10;
+    const cutoff = alternative?.minimum ?? (studentScale === ruleScale ? minCGPA : null);
+    if (cutoff == null) {
       return {
         eligible: false,
         code: 'GPA_EQUIVALENCE_REVIEW',
         reason: 'GPA equivalence review required',
       };
     }
-    if (studentProfile?.gpa == null) {
+    if (studentProfile.gpa < cutoff) {
       return {
         eligible: false,
-        code: 'MISSING_GPA',
-        reason: 'GPA is not set on student profile',
+        reason: `GPA of ${Number(studentProfile.gpa).toFixed(2)} (/${studentScale}) is below the minimum required ${Number(cutoff).toFixed(2)} (/${studentScale})`,
       };
-    }
-    if (cgpa < minCGPA) {
-      return { eligible: false, reason: `GPA of ${cgpa.toFixed(2)} is below the minimum required ${minCGPA.toFixed(2)}` };
     }
   }
 
@@ -115,7 +130,6 @@ export const evaluateScholarshipEligibility = (studentUser, studentProfile, scho
   return {
     eligible: true,
     reason: null,
-    attestationPending,
-    pendingVerificationFields: attestationPending ? ['gpa', 'gpaScale'] : [],
+    pendingVerificationFields: [],
   };
 };

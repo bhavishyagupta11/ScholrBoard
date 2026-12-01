@@ -494,19 +494,13 @@ export function StudentPlacementDashboard() {
                         <div className="text-[10px] subtle flex flex-wrap gap-4 pt-1">
                           <span>Deadline: {new Date(s.deadline).toLocaleDateString()}</span>
                           {(s.eligibility?.minCGPA || 0) > 0 && (
-                            <span>Min CGPA (10-pt): {Number(s.eligibility.minCGPA).toFixed(1)}</span>
+                            <span>Min CGPA ({s.eligibility?.gpaScale || 10}-pt): {Number(s.eligibility.minCGPA).toFixed(1)}</span>
                           )}
                           {s.eligibility?.maxAnnualIncome && (
                             <span>Income Limit: ₹{s.eligibility.maxAnnualIncome.toLocaleString()}</span>
                           )}
                           <span>Min Points: {s.eligibility?.minAchievementPoints || 0} pts</span>
                         </div>
-
-                        {s.isEligible && s.attestationPending && (
-                          <div className="text-[10px] text-amber-300 bg-amber-500/10 p-1.5 rounded mt-2 border border-amber-500/20">
-                            Self-reported GPA: eligible for submission, pending advisor/transcript verification during review.
-                          </div>
-                        )}
 
                         {!s.isEligible && (
                           <div className="text-[10px] text-red-400 bg-red-500/10 p-1.5 rounded mt-2 border border-red-500/20">

@@ -165,7 +165,6 @@ export const getMatchingScholarships = async (req, res) => {
       plainS.isEligible = evaluation.eligible;
       plainS.ineligibilityReason = evaluation.reason;
       plainS.eligibilityCode = evaluation.code || null;
-      plainS.attestationPending = Boolean(evaluation.attestationPending);
       plainS.pendingVerificationFields = evaluation.pendingVerificationFields || [];
 
       return plainS;
@@ -224,7 +223,7 @@ export const applyToScholarship = async (req, res) => {
       department: req.user.department || '',
       achievementPoints: studentProfile.achievementPoints || 0,
       annualIncome: Number(annualIncome),
-      policyVersion: evaluation.attestationPending ? 1 : 2,
+      policyVersion: 2,
     };
 
     const application = await withTransaction(async (session) => {
