@@ -37,7 +37,11 @@ import {
 } from '../services/resumeScoringService.js';
 import { recalculateAndSavePlacementScore } from '../services/placementReadinessService.js';
 import { sha256, canonicalJSON } from '../services/scorePersistence.js';
-import { extractDocumentOwnerId, generateSignedCloudinaryUrl } from '../utils/cloudinaryHelper.js';
+import {
+  extractDocumentOwnerId,
+  generateSignedCloudinaryUrl,
+  isForeignEnvironmentDocumentUrl,
+} from '../utils/cloudinaryHelper.js';
 import { documentBufferCache } from '../utils/documentBufferCache.js';
 import { resolveValidatedDocumentBuffer, inspectCloudinaryFailure } from '../utils/documentDelivery.js';
 import { createRequire } from 'module';
@@ -1080,9 +1084,11 @@ export const analyzeResume = async (req, res) => {
       return res.json({ success: true, analysis });
     }
 
-    // Mark as processing
-    analysis.analysisStatus = 'processing';
-    await analysis.save();
+    // Mark as processing atomically so concurrent retries cannot trigger Mongoose VersionError
+    await ResumeAnalysis.updateOne(
+      { _id: analysis._id, userId: req.user._id, analysisStatus: { $ne: 'completed' } },
+      { $set: { analysisStatus: 'processing', analysisError: null } }
+    );
 
     const startTime = Date.now();
 
@@ -1421,11 +1427,48 @@ You must return VALID JSON ONLY with this exact schema:
       if (linkedin) profileUpdate['socialLinks.linkedin'] = linkedin;
     }
 
+    const analysisUpdate = {
+      extractedText: analysis.extractedText,
+      model: analysis.model,
+      promptVersion: analysis.promptVersion,
+      analysisVersion: analysis.analysisVersion,
+      evidenceSchemaVersion: analysis.evidenceSchemaVersion,
+      analysisTimestamp: analysis.analysisTimestamp,
+      careerTrackAtAnalysis: analysis.careerTrackAtAnalysis,
+      extractedEvidenceHash: analysis.extractedEvidenceHash,
+      sections: analysis.sections,
+      experience: analysis.experience,
+      technicalSkills: analysis.technicalSkills,
+      projects: analysis.projects,
+      qualitySignals: analysis.qualitySignals,
+      keywordAlignment: analysis.keywordAlignment,
+      fieldConfidence: analysis.fieldConfidence,
+      overallScore: analysis.overallScore,
+      atsScore: analysis.atsScore,
+      dimensionCoverage: analysis.dimensionCoverage,
+      skillsDetected: analysis.skillsDetected,
+      parsedData: analysis.parsedData,
+      analysisStatus: 'completed',
+      analysisError: null,
+      analysisDurationMs: analysis.analysisDurationMs,
+      isCurrent: true,
+      ...(analysis.summary !== undefined ? { summary: analysis.summary } : {}),
+      ...(analysis.strengths !== undefined ? { strengths: analysis.strengths } : {}),
+      ...(analysis.improvements !== undefined ? { improvements: analysis.improvements } : {}),
+      ...(analysis.skillGaps !== undefined ? { skillGaps: analysis.skillGaps } : {}),
+      ...(analysis.recommendedRoles !== undefined ? { recommendedRoles: analysis.recommendedRoles } : {}),
+      ...(analysis.keywordsToAdd !== undefined ? { keywordsToAdd: analysis.keywordsToAdd } : {}),
+    };
+
+    let updatedAnalysis = analysis;
     const updatedProfile = await withTransaction(async session => {
       await lockDocumentReference(analysis.fileUrl, session, req.user._id);
       await ResumeAnalysis.updateMany({ userId: req.user._id, _id: { $ne: analysis._id }, isCurrent: true }, { $set: { isCurrent: false } }, { session });
-      analysis.isCurrent = true;
-      await analysis.save({ session });
+      updatedAnalysis = await ResumeAnalysis.findOneAndUpdate(
+        { _id: analysis._id, userId: req.user._id },
+        { $set: analysisUpdate },
+        { new: true, session }
+      );
       return Profile.findOneAndUpdate(
       { userId: req.user._id },
       {
@@ -1439,13 +1482,13 @@ You must return VALID JSON ONLY with this exact schema:
     // Trigger placement score recalculation idempotently
     try {
       await recalculateAndSavePlacementScore(updatedProfile._id, 'RESUME_ANALYSIS_COMPLETED', {
-        resumeAnalysis: analysis,
+        resumeAnalysis: updatedAnalysis,
       });
     } catch (recalcErr) {
       console.warn('[aiController] Placement score recalculation after resume analysis warning:', recalcErr.message);
     }
 
-    return res.json({ success: true, analysis });
+    return res.json({ success: true, analysis: updatedAnalysis });
 
   } catch (error) {
     if (error.statusCode) return res.status(error.statusCode).json({ success: false, message: error.message });
@@ -1486,6 +1529,10 @@ export const extractCertificate = async (req, res) => {
     const { fileUrl, mimeType = 'image/jpeg' } = req.body || {};
     if (!fileUrl || typeof fileUrl !== 'string') {
       return res.status(400).json({ success: false, message: 'fileUrl is required' });
+    }
+
+    if (isForeignEnvironmentDocumentUrl(fileUrl)) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Cross-environment document URL is not permitted' });
     }
 
     const asset = mongoose.connection.readyState === 1 ? await findAsset(fileUrl) : null;

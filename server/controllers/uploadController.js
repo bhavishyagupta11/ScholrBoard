@@ -13,7 +13,11 @@ import Application from '../models/Application.js';
 import Activity from '../models/Activity.js';
 import OdRequest from '../models/OdRequest.js';
 import { validateResumeFile } from '../middleware/upload.js';
-import { extractDocumentOwnerId, generateSignedCloudinaryUrl } from '../utils/cloudinaryHelper.js';
+import {
+  extractDocumentOwnerId,
+  generateSignedCloudinaryUrl,
+  isForeignEnvironmentDocumentUrl,
+} from '../utils/cloudinaryHelper.js';
 import { documentBufferCache } from '../utils/documentBufferCache.js';
 import { resolveValidatedDocumentBuffer } from '../utils/documentDelivery.js';
 
@@ -436,6 +440,10 @@ export const proxyPdf = async (req, res) => {
       } else {
         return res.status(400).send('Invalid document URL source');
       }
+    }
+
+    if (isForeignEnvironmentDocumentUrl(rawUrl)) {
+      return res.status(403).send('Forbidden: Cross-environment document URL is not permitted');
     }
 
     const withdrawn = mongoose.connection.readyState === 1 && ((await findAsset(rawUrl))?.withdrawn || await isWithdrawn(rawUrl));

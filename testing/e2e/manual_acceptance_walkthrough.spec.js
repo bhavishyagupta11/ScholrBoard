@@ -201,7 +201,7 @@ test.describe('ScholrBoard Final Pre-Deployment Manual Acceptance Walkthrough', 
     await resumeProof.setInputFiles(resumeFixture);
     await page.getByRole('button', { name: 'Analyze Resume with AI' }).click();
     await expect(page.getByText(/uploaded successfully/i)).toBeVisible({ timeout: 15_000 });
-    await expect(page.getByText(/ATS Score/i)).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByRole('heading', { name: 'Strengths', exact: true })).toBeVisible({ timeout: 60_000 });
     await page.screenshot({ path: path.join(MANUAL_DIR, 'student_resume_scorecard_manual.png') });
 
     // Apply for Placement

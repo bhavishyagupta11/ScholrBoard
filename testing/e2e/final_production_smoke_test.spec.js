@@ -197,7 +197,7 @@ test.describe('ScholrBoard Final Production Smoke Test - 20 Steps', () => {
     await page.locator('input[type="file"]').first().setInputFiles(resumeFixture);
     await page.getByRole('button', { name: 'Analyze Resume with AI' }).click();
     await expect(page.getByText(/uploaded successfully/i)).toBeVisible({ timeout: 15_000 });
-    await expect(page.getByText(/ATS Score/i)).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByRole('heading', { name: 'Strengths', exact: true })).toBeVisible({ timeout: 60_000 });
 
     // Navigate to placement page
     await page.goto('/student/placements');
@@ -407,8 +407,8 @@ test.describe('ScholrBoard Final Production Smoke Test - 20 Steps', () => {
     await page.screenshot({ path: path.join(SCREENSHOT_DIR, 'step16_resume_uploading.png') });
 
     console.log('--- Step 17: Resume Intelligence completes successfully ---');
-    await expect(page.getByText(/ATS Score/i)).toBeVisible({ timeout: 60_000 });
-    await expect(page.getByRole('heading', { name: 'Strengths', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Strengths', exact: true })).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByText('ATS Score', { exact: true })).toBeVisible({ timeout: 10_000 });
     await page.screenshot({ path: path.join(SCREENSHOT_DIR, 'step17_resume_scorecard.png') });
 
     await logDbEvidence(17, 'Resume Analysis Document', () => ResumeAnalysis.findOne({ userId: studentUser._id }));

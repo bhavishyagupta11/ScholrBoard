@@ -24,11 +24,16 @@ import { validateGeminiModels } from '../../config/env.js';
 import { DEFAULT_GEMINI_FALLBACK_MODELS } from '../../config/geminiModels.js';
 import { processDeletion, processDueDeletions } from '../../services/documentDeletion.js';
 import { setGeminiClientFactoryForTest, extractCertificate, sendChatMessage } from '../../controllers/aiController.js';
+import { proxyPdf } from '../../controllers/uploadController.js';
+import { uploadResumeToCloud, uploadToCloudinary } from '../../middleware/upload.js';
+import { parseAndValidateDocumentSource } from '../../utils/documentDelivery.js';
+import { v2 as cloudinary } from 'cloudinary';
 import { documentBufferCache } from '../../utils/documentBufferCache.js';
 import { documentPublicId } from '../../services/documentAssets.js';
 import {
   extractDocumentOwnerId,
   getCloudinaryFolderRoot,
+  isForeignEnvironmentDocumentUrl,
   matchCloudinaryDocumentPath,
 } from '../../utils/cloudinaryHelper.js';
 import {
@@ -41,11 +46,13 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 
 const makeRes = () => {
-  const out = { statusCode: 200, body: null };
+  const out = { statusCode: 200, body: null, headers: {} };
   return {
     out,
     status(c) { out.statusCode = c; return this; },
+    setHeader(k, v) { out.headers[k.toLowerCase()] = v; return this; },
     json(j) { out.body = j; return this; },
+    send(b) { out.body = b; return this; },
   };
 };
 
@@ -496,6 +503,122 @@ describe('V14 Code-Review Findings A–H Verification', () => {
     }
   });
 
+  it('Staging isolation: proxyPdf, extractCertificate, parseAndValidateDocumentSource, and upload failure paths enforce folder isolation', async () => {
+    const origPrefix = process.env.CLOUDINARY_FOLDER_PREFIX;
+    const origCloud = process.env.CLOUDINARY_CLOUD_NAME;
+    const origKey = process.env.CLOUDINARY_API_KEY;
+    const origSecret = process.env.CLOUDINARY_API_SECRET;
+    const origUploadStream = cloudinary.uploader.upload_stream;
+    const origFindOne = mongoose.Model.findOne;
+    const ownerId = '507f191e810c19729de860ea';
+    const otherId = '507f191e810c19729de860eb';
+    const stagingPdfUrl = `https://res.cloudinary.com/demo/raw/authenticated/v1/scholrmind-staging/resumes/${ownerId}/cv.pdf`;
+    const prodPdfUrl = `https://res.cloudinary.com/demo/raw/authenticated/v1/scholrmind/certificates/${ownerId}/prod.pdf`;
+    const foreignStagingUrl = `https://res.cloudinary.com/demo/raw/authenticated/v1/scholrmind-staging/resumes/${otherId}/other.pdf`;
+    const pdfBytes = Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF');
+    let savedLocalFile = null;
+
+    try {
+      // Production root blocks staging URLs
+      delete process.env.CLOUDINARY_FOLDER_PREFIX;
+      assert.equal(isForeignEnvironmentDocumentUrl(stagingPdfUrl), true);
+      assert.equal(isForeignEnvironmentDocumentUrl(prodPdfUrl), false);
+      const prodRejectsStagingProxy = makeRes();
+      await proxyPdf({ query: { url: stagingPdfUrl }, user: { _id: ownerId, role: 'student' } }, prodRejectsStagingProxy);
+      assert.equal(prodRejectsStagingProxy.out.statusCode, 403);
+
+      // Staging root allows owner staging URL and blocks both cross-tenant and production URLs
+      process.env.CLOUDINARY_FOLDER_PREFIX = 'scholrmind-staging';
+      assert.equal(isForeignEnvironmentDocumentUrl(prodPdfUrl), true);
+      assert.equal(isForeignEnvironmentDocumentUrl(stagingPdfUrl), false);
+      assert.equal(parseAndValidateDocumentSource(prodPdfUrl).valid, false);
+      assert.equal(parseAndValidateDocumentSource(stagingPdfUrl).valid, true);
+
+      documentBufferCache.set(ownerId, stagingPdfUrl, pdfBytes, 'application/pdf');
+      const ownerProxyRes = makeRes();
+      await proxyPdf({ query: { url: stagingPdfUrl }, user: { _id: ownerId, role: 'student' } }, ownerProxyRes);
+      assert.equal(ownerProxyRes.out.statusCode, 200);
+      assert.equal(Buffer.compare(ownerProxyRes.out.body, pdfBytes), 0);
+
+      const foreignOwnerRes = makeRes();
+      await proxyPdf({ query: { url: foreignStagingUrl }, user: { _id: ownerId, role: 'student' } }, foreignOwnerRes);
+      assert.equal(foreignOwnerRes.out.statusCode, 403);
+
+      const stagingRejectsProdProxy = makeRes();
+      await proxyPdf({ query: { url: prodPdfUrl }, user: { _id: ownerId, role: 'student' } }, stagingRejectsProdProxy);
+      assert.equal(stagingRejectsProdProxy.out.statusCode, 403);
+
+      const stagingRejectsProdExtract = makeRes();
+      await extractCertificate({ body: { fileUrl: prodPdfUrl }, user: { _id: ownerId, role: 'student' } }, stagingRejectsProdExtract);
+      assert.equal(stagingRejectsProdExtract.out.statusCode, 403);
+
+      const crossTenantExtract = makeRes();
+      await extractCertificate(
+        { body: { fileUrl: `https://res.cloudinary.com/demo/raw/authenticated/v1/scholrmind-staging/certificates/${otherId}/c.pdf` }, user: { _id: ownerId, role: 'student' } },
+        crossTenantExtract
+      );
+      assert.equal(crossTenantExtract.out.statusCode, 403);
+
+      // Local fallback strips scholrmind-staging/ cleanly when Cloudinary is unconfigured in dev/test
+      delete process.env.CLOUDINARY_CLOUD_NAME;
+      delete process.env.CLOUDINARY_API_KEY;
+      delete process.env.CLOUDINARY_API_SECRET;
+      process.env.NODE_ENV = 'test';
+      const localReq = {
+        user: { _id: ownerId },
+        protocol: 'http',
+        get: () => '127.0.0.1:5000',
+        file: {
+          mimetype: 'application/pdf',
+          originalname: 'staging-cv.pdf',
+          size: pdfBytes.length,
+          buffer: pdfBytes,
+        },
+      };
+      const localNextRes = makeRes();
+      let nextCalled = false;
+      await uploadResumeToCloud(localReq, localNextRes, () => { nextCalled = true; });
+      assert.equal(nextCalled, true);
+      assert.match(localReq.file.cloudinaryPublicId, new RegExp(`^/uploads/resumes/${ownerId}/`));
+      savedLocalFile = path.resolve(process.cwd(), localReq.file.cloudinaryPublicId.replace(/^\/+/, ''));
+
+      // Cloudinary upload stream error rejects cleanly and returns 500 JSON in middleware
+      process.env.CLOUDINARY_CLOUD_NAME = 'demo';
+      process.env.CLOUDINARY_API_KEY = 'key_123';
+      process.env.CLOUDINARY_API_SECRET = 'sec_123';
+      let capturedOptions = null;
+      cloudinary.uploader.upload_stream = (opts, cb) => {
+        capturedOptions = opts;
+        return {
+          end: () => cb(new Error('Simulated Cloudinary upload stream failure')),
+        };
+      };
+      await assert.rejects(
+        () => uploadToCloudinary(pdfBytes, `scholrmind-staging/resumes/${ownerId}`, { resource_type: 'raw' }),
+        /Simulated Cloudinary upload stream failure/
+      );
+      assert.equal(capturedOptions.disable_promises, true);
+      assert.equal(capturedOptions.folder, `scholrmind-staging/resumes/${ownerId}`);
+
+      const failedMiddlewareRes = makeRes();
+      let failedNext = false;
+      await uploadResumeToCloud(localReq, failedMiddlewareRes, () => { failedNext = true; });
+      assert.equal(failedNext, false);
+      assert.equal(failedMiddlewareRes.out.statusCode, 500);
+      assert.equal(failedMiddlewareRes.out.body?.success, false);
+    } finally {
+      cloudinary.uploader.upload_stream = origUploadStream;
+      mongoose.Model.findOne = origFindOne;
+      if (savedLocalFile && fs.existsSync(savedLocalFile)) {
+        fs.rmSync(savedLocalFile, { force: true });
+      }
+      if (origPrefix !== undefined) process.env.CLOUDINARY_FOLDER_PREFIX = origPrefix; else delete process.env.CLOUDINARY_FOLDER_PREFIX;
+      if (origCloud !== undefined) process.env.CLOUDINARY_CLOUD_NAME = origCloud; else delete process.env.CLOUDINARY_CLOUD_NAME;
+      if (origKey !== undefined) process.env.CLOUDINARY_API_KEY = origKey; else delete process.env.CLOUDINARY_API_KEY;
+      if (origSecret !== undefined) process.env.CLOUDINARY_API_SECRET = origSecret; else delete process.env.CLOUDINARY_API_SECRET;
+    }
+  });
+
   it('Staging isolation: EMAIL_ALLOWED_RECIPIENTS restricts outbound email and password resets', async () => {
     const origAllowlist = process.env.EMAIL_ALLOWED_RECIPIENTS;
     const sentPayloads = [];
@@ -505,6 +628,16 @@ describe('V14 Code-Review Findings A–H Verification', () => {
           sentPayloads.push(payload);
           return { data: { id: 'msg_test_1' } };
         },
+      },
+    };
+    const apiErrorResend = {
+      emails: {
+        send: async () => ({ error: { message: 'Resend API rate limit exceeded' } }),
+      },
+    };
+    const throwingResend = {
+      emails: {
+        send: async () => { throw new Error('Resend socket timeout'); },
       },
     };
     try {
@@ -536,6 +669,24 @@ describe('V14 Code-Review Findings A–H Verification', () => {
       assert.equal(sentPayloads.length, 1);
       assert.deepEqual(sentPayloads[0].to, ['QA Student <QA.STUDENT@EXAMPLE.EDU>']);
 
+      const failedApiSend = await sendEmail({
+        to: 'qa.student@example.edu',
+        subject: 'API error test',
+        html: '<p>Err</p>',
+        resendClient: apiErrorResend,
+      });
+      assert.equal(failedApiSend.delivered, false);
+      assert.equal(failedApiSend.error, 'Resend API rate limit exceeded');
+
+      const thrownSend = await sendEmail({
+        to: 'qa.student@example.edu',
+        subject: 'Thrown error test',
+        html: '<p>Err</p>',
+        resendClient: throwingResend,
+      });
+      assert.equal(thrownSend.delivered, false);
+      assert.equal(thrownSend.error, 'Resend socket timeout');
+
       const blockedReset = await sendPasswordResetEmail({
         to: 'outside@example.com',
         name: 'Outside',
@@ -556,6 +707,24 @@ describe('V14 Code-Review Findings A–H Verification', () => {
       assert.equal(allowedReset.success, true);
       assert.equal(sentPayloads.length, 2);
       assert.deepEqual(sentPayloads[1].to, ['qa.student@example.edu']);
+
+      const failedApiReset = await sendPasswordResetEmail({
+        to: 'qa.student@example.edu',
+        name: 'QA Student',
+        resetUrl: 'https://staging.example.com/reset/abc',
+        resendClient: apiErrorResend,
+      });
+      assert.equal(failedApiReset.success, false);
+      assert.equal(failedApiReset.error, 'Resend API rate limit exceeded');
+
+      const thrownReset = await sendPasswordResetEmail({
+        to: 'qa.student@example.edu',
+        name: 'QA Student',
+        resetUrl: 'https://staging.example.com/reset/abc',
+        resendClient: throwingResend,
+      });
+      assert.equal(thrownReset.success, false);
+      assert.equal(thrownReset.error, 'Resend socket timeout');
     } finally {
       if (origAllowlist !== undefined) process.env.EMAIL_ALLOWED_RECIPIENTS = origAllowlist;
       else delete process.env.EMAIL_ALLOWED_RECIPIENTS;

@@ -769,11 +769,13 @@ export function ResumeAnalyzerPage() {
   // ── Poll a single analysis until completed/failed ────────────────────────────
   const pollAnalysis = useCallback((id) => {
     clearInterval(pollTimerRef.current);
+    let consecutiveErrors = 0;
 
     const check = async () => {
       try {
         const res = await uploadApi.getResumeAnalysis(id);
         const a   = res.analysis || res;
+        consecutiveErrors = 0;
 
         // Only apply to UI if this polled item is still the active selection
         if (activeIdRef.current === id) {
@@ -802,11 +804,14 @@ export function ResumeAnalyzerPage() {
           }
         }
       } catch (err) {
+        consecutiveErrors += 1;
         console.error('Poll error:', err);
-        clearInterval(pollTimerRef.current);
-        if (activeIdRef.current === id) {
-          setProcessing(false);
-          setAnalysisError('Lost connection while checking analysis status.');
+        if (consecutiveErrors >= 3) {
+          clearInterval(pollTimerRef.current);
+          if (activeIdRef.current === id) {
+            setProcessing(false);
+            setAnalysisError('Lost connection while checking analysis status.');
+          }
         }
       }
     };
@@ -876,14 +881,14 @@ export function ResumeAnalyzerPage() {
   }, [processing, pollAnalysis]);
 
   // ── Fetch history list ───────────────────────────────────────────────────────
-  const fetchAnalyses = useCallback(async () => {
+  const fetchAnalyses = useCallback(async ({ skipAutoSelect = false } = {}) => {
     try {
       const res = await uploadApi.getResumeAnalyses();
       const list = res.analyses || [];
       setAnalyses(list);
 
       // Auto-select latest analysis on initial load if none currently selected
-      if (!activeIdRef.current && list.length > 0) {
+      if (!skipAutoSelect && !activeIdRef.current && list.length > 0) {
         const firstId = resolveId(list[0]._id);
         if (firstId) {
           loadAnalysis(firstId);
@@ -946,15 +951,19 @@ export function ResumeAnalyzerPage() {
       setFile(null);
       if (fileInputRef.current) fileInputRef.current.value = '';
 
-      // Refresh history and sync profile resumeUrl across SPA views
-      await fetchAnalyses();
-      await refreshProfile?.();
-
       if (aid) {
+        clearInterval(pollTimerRef.current);
+        activeIdRef.current = aid;
         setActiveId(aid);
         setActiveAnalysis(null);
         setProcessing(true);
+      }
 
+      // Refresh history and sync profile resumeUrl across SPA views without auto-selecting stale prior items
+      await fetchAnalyses({ skipAutoSelect: Boolean(aid) });
+      await refreshProfile?.();
+
+      if (aid) {
         // Trigger AI analysis
         try {
           await aiApi.analyzeResume(aid);

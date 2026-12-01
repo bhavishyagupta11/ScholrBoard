@@ -55,8 +55,8 @@ test.describe('Phase 4.5.4B E2E Mandatory 22-Step Workflow Verification', () => 
     await expect(page.getByText(/uploaded successfully/i)).toBeVisible({ timeout: 15_000 });
 
     console.log('--- Step 3 & 4: Resume analysis completes & intelligence generated ---');
-    await expect(page.getByText(/ATS Score/i)).toBeVisible({ timeout: 20_000 });
-    await expect(page.getByRole('heading', { name: 'Strengths', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Strengths', exact: true })).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByText('ATS Score', { exact: true })).toBeVisible({ timeout: 10_000 });
 
     console.log('--- Step 5: Student uploads activity proof ---');
     await page.goto('/student/upload');

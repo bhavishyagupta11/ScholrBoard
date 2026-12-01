@@ -42,6 +42,17 @@ export function extractDocumentOwnerId(url) {
 }
 
 /**
+ * Returns true when a document URL references a different ScholrBoard
+ * Cloudinary folder root (e.g. 'scholrmind' while 'scholrmind-staging' is active).
+ */
+export function isForeignEnvironmentDocumentUrl(url) {
+  if (typeof url !== 'string' || !url) return false;
+  const activeRoot = getCloudinaryFolderRoot();
+  const match = url.match(/\/(scholrmind(?:[-_][a-zA-Z0-9_-]+)?)\/(?:resumes|certificates|activity-proofs|avatars)(?:\/|$)/i);
+  return Boolean(match && match[1].toLowerCase() !== activeRoot.toLowerCase());
+}
+
+/**
  * Matches a Cloudinary pathname under the active upload folder prefix and
  * returns the matched folder-relative public ID candidate.
  */
