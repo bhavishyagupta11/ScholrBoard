@@ -48,7 +48,12 @@ export const evaluatePlacementEligibility = (studentUser, studentProfile, opport
     return { eligible: false, reason: `Placement Readiness Score of ${readinessScore} is below required ${minPlacementReadinessScore}` };
   }
 
-  return { eligible: true, reason: null };
+  return {
+    eligible: true,
+    reason: null,
+    advisoryVerificationPending: Boolean(academic.advisoryVerificationPending),
+    pendingVerificationFields: academic.pendingVerificationFields || [],
+  };
 };
 
 /**

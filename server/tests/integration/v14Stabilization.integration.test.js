@@ -1,5 +1,8 @@
 import { describe, it, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import express from 'express';
+import jwt from 'jsonwebtoken';
+import { randomBytes } from 'node:crypto';
 import mongoose from 'mongoose';
 import { validateIntegrationTestDatabaseUri } from '../helpers/testDatabaseGuard.js';
 import User from '../../models/User.js';
@@ -10,12 +13,17 @@ import Activity from '../../models/Activity.js';
 import OdRequest from '../../models/OdRequest.js';
 import AiChatHistory from '../../models/AiChatHistory.js';
 import Opportunity from '../../models/Opportunity.js';
+import Application from '../../models/Application.js';
+import ResumeAnalysis from '../../models/ResumeAnalysis.js';
 import { withdrawDocument, processDeletion, processDueDeletions } from '../../services/documentDeletion.js';
 import { createActivity } from '../../controllers/activityController.js';
 import { createOdRequest } from '../../controllers/odController.js';
 import { verifyAcademics } from '../../controllers/profileController.js';
 import { getSystemAnalytics } from '../../controllers/analyticsController.js';
 import { sendChatMessage, extractCertificate, setGeminiClientFactoryForTest } from '../../controllers/aiController.js';
+import { recalculateAndSavePlacementScore } from '../../services/placementReadinessService.js';
+import applicationRoutes from '../../routes/applications.js';
+import opportunityRoutes from '../../routes/opportunities.js';
 import { documentBufferCache } from '../../utils/documentBufferCache.js';
 
 const makeRes = () => {
@@ -48,6 +56,8 @@ describe('V14 Stabilization Integration Suite (Replica Set Transactions)', () =>
       OdRequest.deleteMany({}),
       AiChatHistory.deleteMany({}),
       Opportunity.deleteMany({}),
+      Application.deleteMany({}),
+      ResumeAnalysis.deleteMany({}),
     ]);
 
     faculty = await User.create({
@@ -259,5 +269,198 @@ describe('V14 Stabilization Integration Suite (Replica Set Transactions)', () =>
 
     const thread = await AiChatHistory.findById(convId);
     assert.equal(thread.messages.length, 2, 'Failed second turn must not corrupt conversation history');
+  });
+
+  it('Direct HTTP placement submission enforces readiness threshold (<, ===, >), recalculation sync, and advisory policyVersion', async () => {
+    const prevJwt = process.env.JWT_SECRET;
+    process.env.JWT_SECRET = randomBytes(48).toString('hex');
+    const token = jwt.sign({ _id: String(student._id), role: 'student' }, process.env.JWT_SECRET);
+
+    const app = express();
+    app.use(express.json());
+    app.use('/api/opportunities', opportunityRoutes);
+    app.use('/api/applications', applicationRoutes);
+    const server = await new Promise((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
+    const authed = (urlPath, opts = {}) =>
+      fetch(`${baseUrl}${urlPath}`, {
+        ...opts,
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...(opts.headers || {}) },
+      });
+
+    try {
+      const prof = await Profile.findOneAndUpdate(
+        { userId: student._id },
+        { $set: { gpa: 9.0, gpaScale: 10, backlogs: 0, placementReadinessScore: 85 } },
+        { new: true }
+      );
+      const resumeUrl = `https://res.cloudinary.com/demo/raw/authenticated/v1/scholrmind/resumes/${student._id}/readiness-test.pdf`;
+
+      const dept = student.department || 'BT';
+      const [opHigh, opExact, opBelowCutoff, opGated] = await Opportunity.create([
+        {
+          driveCode: 'READINESS-75',
+          title: 'High Threshold Role',
+          company: 'GateCorp High',
+          type: 'Full-time',
+          description: 'Threshold enforcement check',
+          salaryPackage: 900000,
+          deadline: new Date(Date.now() + 7 * 86400000),
+          status: 'Published',
+          postedBy: admin._id,
+          eligibility: { eligibleDepartments: [dept], minPlacementReadinessScore: 75 },
+        },
+        {
+          driveCode: 'READINESS-EXACT',
+          title: 'Exact Boundary Role',
+          company: 'GateCorp Boundary',
+          type: 'Full-time',
+          description: 'Boundary equality check',
+          salaryPackage: 700000,
+          deadline: new Date(Date.now() + 7 * 86400000),
+          status: 'Published',
+          postedBy: admin._id,
+          eligibility: { eligibleDepartments: [dept], minPlacementReadinessScore: 37 },
+        },
+        {
+          driveCode: 'READINESS-ABOVE',
+          title: 'Above Threshold Role',
+          company: 'GateCorp Above',
+          type: 'Full-time',
+          description: 'Above threshold check',
+          salaryPackage: 650000,
+          deadline: new Date(Date.now() + 7 * 86400000),
+          status: 'Published',
+          postedBy: admin._id,
+          eligibility: { eligibleDepartments: [dept], minPlacementReadinessScore: 25 },
+        },
+        {
+          driveCode: 'GPA-GATED-8',
+          title: 'Verified GPA Role',
+          company: 'GateCorp GPA',
+          type: 'Full-time',
+          description: 'Advisory vs strict verification check',
+          salaryPackage: 800000,
+          deadline: new Date(Date.now() + 7 * 86400000),
+          status: 'Published',
+          postedBy: admin._id,
+          eligibility: { eligibleDepartments: [dept], minCGPA: 8.0, minPlacementReadinessScore: 25 },
+        },
+      ]);
+
+      // 1. Before recalculation (seeded PRS=85 > 75): matching returns eligible=true for READINESS-75
+      const matchBefore = await (await authed('/api/opportunities/matching')).json();
+      assert.equal(matchBefore.opportunities.find((o) => o.driveCode === 'READINESS-75').isEligible, true);
+
+      // 2. Real formula recalculation after uploading a 0-score sample certificate PDF drops PRS below 75
+      const activeResume = await ResumeAnalysis.create({
+        userId: student._id,
+        fileUrl: resumeUrl,
+        fileName: 'sample-cert.pdf',
+        fileSize: 781,
+        mimeType: 'application/pdf',
+        analysisStatus: 'completed',
+        isCurrent: true,
+        sections: { hasSummary: false, hasEducation: false, hasExperience: false, hasProjects: false, hasSkills: false, hasContactInfo: false },
+        qualitySignals: { hasQuantifiedItems: false, hasActionVerbs: false },
+        fieldConfidence: { sections: 'HIGH', experience: 'HIGH', technicalSkills: 'HIGH', projects: 'HIGH', qualitySignals: 'HIGH' },
+        experience: [],
+        technicalSkills: [],
+        projects: [],
+      });
+      const recalced = await recalculateAndSavePlacementScore(prof._id, 'v14 downward readiness regression test');
+      const recomputedScore = recalced.placementReadinessScore;
+      assert.ok(recomputedScore < 75 && recomputedScore >= 25, `Expected recomputed score in [25, 75), got ${recomputedScore}`);
+
+      // Sync exact boundary drive threshold dynamically to equal recomputedScore so === and > boundaries test against formula output
+      await Opportunity.updateOne({ _id: opExact._id }, { $set: { 'eligibility.minPlacementReadinessScore': recomputedScore } });
+      await Opportunity.updateOne({ _id: opBelowCutoff._id }, { $set: { 'eligibility.minPlacementReadinessScore': recomputedScore - 1 } });
+
+      // Matching now marks strictly-below READINESS-75 ineligible, while equal & above-threshold drives are eligible
+      const matchAfter = await (await authed('/api/opportunities/matching')).json();
+      const after75 = matchAfter.opportunities.find((o) => o.driveCode === 'READINESS-75');
+      const afterExact = matchAfter.opportunities.find((o) => o.driveCode === 'READINESS-EXACT');
+      const afterAbove = matchAfter.opportunities.find((o) => o.driveCode === 'READINESS-ABOVE');
+      assert.equal(after75.isEligible, false);
+      assert.match(after75.ineligibilityReason, /below required 75/);
+      assert.equal(afterExact.isEligible, true);
+      assert.equal(afterAbove.isEligible, true);
+
+      // 3. Direct HTTP POST cannot bypass READINESS-75 check
+      const resBelow = await authed(`/api/applications/opportunity/${opHigh._id}/apply`, {
+        method: 'POST',
+        body: JSON.stringify({ resumeUrl }),
+      });
+      assert.equal(resBelow.status, 400);
+      assert.equal(await Application.countDocuments({ opportunityId: opHigh._id, studentId: student._id }), 0);
+
+      // 4. Direct HTTP POST accepts exact boundary (score === minPlacementReadinessScore) and strictly above (score > minPlacementReadinessScore)
+      const resExact = await authed(`/api/applications/opportunity/${opExact._id}/apply`, {
+        method: 'POST',
+        body: JSON.stringify({ resumeUrl }),
+      });
+      assert.equal(resExact.status, 201);
+      const exactBody = await resExact.json();
+      assert.equal(exactBody.application.eligibilitySnapshot.placementReadinessScore, recomputedScore);
+
+      const resAbove = await authed(`/api/applications/opportunity/${opBelowCutoff._id}/apply`, {
+        method: 'POST',
+        body: JSON.stringify({ resumeUrl }),
+      });
+      assert.equal(resAbove.status, 201);
+
+      // 5. Upward recalculation (adding real resume evidence >= 75) restores eligibility on READINESS-75
+      await ResumeAnalysis.updateOne(
+        { _id: activeResume._id },
+        {
+          $set: {
+            sections: { hasSummary: true, hasEducation: true, hasExperience: true, hasProjects: true, hasSkills: true, hasContactInfo: true },
+            qualitySignals: { hasQuantifiedItems: true, hasActionVerbs: true },
+            experience: [{ role: 'Intern', company: 'Tech', durationMonths: 75, isTechnical: true }],
+            technicalSkills: ['JS', 'TS', 'React', 'Node', 'MongoDB', 'SQL', 'Docker', 'AWS', 'Git', 'Python'],
+            projects: [{ title: 'P1', techStack: ['React'], hasQuantifiedImpact: true }],
+          },
+        }
+      );
+      const upwardRecalc = await recalculateAndSavePlacementScore(prof._id, 'v14 upward readiness recovery test');
+      assert.ok(upwardRecalc.placementReadinessScore >= 75, `Expected upward score >= 75, got ${upwardRecalc.placementReadinessScore}`);
+      const matchUpward = await (await authed('/api/opportunities/matching')).json();
+      assert.equal(matchUpward.opportunities.find((o) => o.driveCode === 'READINESS-75').isEligible, true);
+      const resUpward = await authed(`/api/applications/opportunity/${opHigh._id}/apply`, {
+        method: 'POST',
+        body: JSON.stringify({ resumeUrl }),
+      });
+      assert.equal(resUpward.status, 201);
+
+      // 6. Strict vs Advisory rollout for unverified GPA-gated drive (student.gpa=9.0 >= 8.0, but academicVerification unverified)
+      delete process.env.ACADEMIC_VERIFICATION_ENFORCEMENT;
+      const resStrictGpa = await authed(`/api/applications/opportunity/${opGated._id}/apply`, {
+        method: 'POST',
+        body: JSON.stringify({ resumeUrl }),
+      });
+      assert.equal(resStrictGpa.status, 400);
+      assert.equal((await resStrictGpa.json()).code, 'VERIFICATION_REQUIRED');
+
+      process.env.ACADEMIC_VERIFICATION_ENFORCEMENT = 'advisory';
+      const matchAdv = await (await authed('/api/opportunities/matching')).json();
+      const gatedMatch = matchAdv.opportunities.find((o) => o.driveCode === 'GPA-GATED-8');
+      assert.equal(gatedMatch.isEligible, true);
+      assert.equal(gatedMatch.advisoryVerificationPending, true);
+
+      const resAdvGpa = await authed(`/api/applications/opportunity/${opGated._id}/apply`, {
+        method: 'POST',
+        body: JSON.stringify({ resumeUrl }),
+      });
+      assert.equal(resAdvGpa.status, 201);
+      const advAppBody = await resAdvGpa.json();
+      assert.equal(advAppBody.application.eligibilitySnapshot.policyVersion, 1, 'Advisory unverified submission must flag policyVersion 1 for review');
+    } finally {
+      delete process.env.ACADEMIC_VERIFICATION_ENFORCEMENT;
+      if (prevJwt !== undefined) process.env.JWT_SECRET = prevJwt;
+      else delete process.env.JWT_SECRET;
+      await new Promise((resolve) => server.close(resolve));
+    }
   });
 });

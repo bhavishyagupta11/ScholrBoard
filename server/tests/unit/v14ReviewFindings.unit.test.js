@@ -2,6 +2,7 @@ import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { EventEmitter } from 'node:events';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import Activity from '../../models/Activity.js';
@@ -9,6 +10,7 @@ import mongoose from 'mongoose';
 import OdRequest from '../../models/OdRequest.js';
 import Profile from '../../models/Profile.js';
 import User from '../../models/User.js';
+import AiChatHistory from '../../models/AiChatHistory.js';
 import ScholarshipApplication from '../../models/ScholarshipApplication.js';
 import Asset from '../../models/DocumentAsset.js';
 import Deletion from '../../models/DocumentDeletion.js';
@@ -17,8 +19,11 @@ import { createOdRequest, updateOdRequest } from '../../controllers/odController
 import { verifyAcademics } from '../../controllers/profileController.js';
 import { getScholarshipApplications } from '../../controllers/scholarshipController.js';
 import { academicEligibility } from '../../services/academicPolicy.js';
+import { evaluatePlacementEligibility } from '../../services/eligibilityService.js';
+import { validateGeminiModels } from '../../config/env.js';
+import { DEFAULT_GEMINI_FALLBACK_MODELS } from '../../config/geminiModels.js';
 import { processDeletion, processDueDeletions } from '../../services/documentDeletion.js';
-import { setGeminiClientFactoryForTest, extractCertificate } from '../../controllers/aiController.js';
+import { setGeminiClientFactoryForTest, extractCertificate, sendChatMessage } from '../../controllers/aiController.js';
 import { documentBufferCache } from '../../utils/documentBufferCache.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -276,5 +281,93 @@ describe('V14 Code-Review Findings A–H Verification', () => {
 
     const placementSrc = fs.readFileSync(path.join(repoRoot, 'client/src/pages/AdminPlacementDashboard.jsx'), 'utf8');
     assert.ok(placementSrc.includes('Minimum CGPA (10-point scale)'), 'Scholarship threshold label must explicitly indicate 10-point scale');
+    assert.ok(placementSrc.includes('Advisory verification pending review'), 'Admin review UI must distinguish advisory pending review submissions');
+  });
+
+  it('Placement readiness threshold boundary rejects strictly below, accepts equal/above, and propagates advisory flags', () => {
+    const student = { semester: 6, department: 'CSE' };
+    const mkOp = (minPRS, extra = {}) => ({ eligibility: { eligibleDepartments: ['CSE'], minPlacementReadinessScore: minPRS, ...extra } });
+
+    const below = evaluatePlacementEligibility(student, { placementReadinessScore: 37 }, mkOp(75));
+    assert.equal(below.eligible, false);
+    assert.match(below.reason, /below required 75/);
+
+    const boundaryBelow = evaluatePlacementEligibility(student, { placementReadinessScore: 74 }, mkOp(75));
+    assert.equal(boundaryBelow.eligible, false);
+
+    const exact = evaluatePlacementEligibility(student, { placementReadinessScore: 75 }, mkOp(75));
+    assert.equal(exact.eligible, true);
+
+    const above = evaluatePlacementEligibility(student, { placementReadinessScore: 76 }, mkOp(75));
+    assert.equal(above.eligible, true);
+
+    // Workflow fixture cutoff (25) accepts 37 recomputed score while still rejecting genuine <25 profiles
+    assert.equal(evaluatePlacementEligibility(student, { placementReadinessScore: 37 }, mkOp(25)).eligible, true);
+    assert.equal(evaluatePlacementEligibility(student, { placementReadinessScore: 24 }, mkOp(25)).eligible, false);
+
+    // Advisory rollout flag propagation through evaluatePlacementEligibility
+    const gpaProfile = { gpa: 8.5, gpaScale: 10, graduationYear: 2026, placementReadinessScore: 80 };
+    const gpaOp = mkOp(75, { minCGPA: 7.5, passingYear: 2026 });
+    assert.equal(evaluatePlacementEligibility(student, gpaProfile, gpaOp).code, 'VERIFICATION_REQUIRED');
+
+    process.env.ACADEMIC_VERIFICATION_ENFORCEMENT = 'advisory';
+    const advPass = evaluatePlacementEligibility(student, gpaProfile, gpaOp);
+    assert.equal(advPass.eligible, true);
+    assert.equal(advPass.advisoryVerificationPending, true);
+    assert.deepEqual(advPass.pendingVerificationFields, ['graduationYear', 'gpa', 'gpaScale']);
+  });
+
+  it('AI model validation rejects retired gemini-2.5-flash-lite, uses multi-model default fallbacks, and aborts on client close', async () => {
+    const origPrimary = process.env.GEMINI_PRIMARY_MODEL;
+    const origFallback = process.env.GEMINI_FALLBACK_MODELS;
+    const origCreate = AiChatHistory.create;
+    try {
+      delete process.env.GEMINI_PRIMARY_MODEL;
+      delete process.env.GEMINI_FALLBACK_MODELS;
+      const defaults = validateGeminiModels();
+      assert.equal(defaults.primary, 'gemini-3.8-flash');
+      assert.deepEqual(defaults.fallbacks, DEFAULT_GEMINI_FALLBACK_MODELS.split(','));
+      assert.equal(defaults.fallbacks.includes('gemini-3-flash-preview'), true);
+      assert.equal(defaults.fallbacks.includes('gemini-3.5-flash-lite'), true);
+
+      process.env.GEMINI_PRIMARY_MODEL = 'gemini-2.5-flash-lite';
+      assert.throws(() => validateGeminiModels(), /deprecated or invalid/);
+
+      process.env.GEMINI_PRIMARY_MODEL = 'gemini-3.8-flash';
+      process.env.GEMINI_FALLBACK_MODELS = 'gemini-3.5-flash-lite,gemini-3-flash-preview';
+      let calls = 0;
+      let created = 0;
+      AiChatHistory.create = async () => { created++; return {}; };
+      const res = Object.assign(new EventEmitter(), {
+        statusCode: 200,
+        body: null,
+        writableEnded: false,
+        writableFinished: false,
+        status(c) { this.statusCode = c; return this; },
+        json(j) { this.body = j; this.writableEnded = true; this.writableFinished = true; return this; },
+      });
+
+      setGeminiClientFactoryForTest(() => ({
+        getGenerativeModel: () => ({
+          startChat: () => ({
+            sendMessage: () => new Promise((resolve) => {
+              calls++;
+              setTimeout(() => res.emit('close'), 15);
+              setTimeout(() => resolve({ response: { text: () => 'late' } }), 5000);
+            }),
+          }),
+        }),
+      }));
+
+      await sendChatMessage({ user: { _id: '507f1f77bcf86cd799439088' }, body: { message: 'Deloitte HCE prep?' } }, res);
+      assert.equal(calls, 1, 'Aborting client socket must stop before trying fallback models');
+      assert.equal(created, 0, 'Cancelled request must not write AiChatHistory');
+      assert.equal(res.statusCode, 499);
+    } finally {
+      setGeminiClientFactoryForTest(null);
+      AiChatHistory.create = origCreate;
+      if (origPrimary !== undefined) process.env.GEMINI_PRIMARY_MODEL = origPrimary; else delete process.env.GEMINI_PRIMARY_MODEL;
+      if (origFallback !== undefined) process.env.GEMINI_FALLBACK_MODELS = origFallback; else delete process.env.GEMINI_FALLBACK_MODELS;
+    }
   });
 });

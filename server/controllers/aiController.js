@@ -15,6 +15,11 @@
  *   (skills, goals, activities, GPA) so AI responses are truly personal.
  */
 import { GoogleGenerativeAI } from '@google/generative-ai';
+import {
+  DEPRECATED_GEMINI_MODELS,
+  DEFAULT_GEMINI_PRIMARY_MODEL,
+  DEFAULT_GEMINI_FALLBACK_MODELS,
+} from '../config/geminiModels.js';
 import { findAsset, lockDocumentReference, isWithdrawn } from '../services/documentAssets.js';
 import { withTransaction } from '../utils/withTransaction.js';
 import mongoose from 'mongoose';
@@ -153,26 +158,18 @@ const buildGeminiHistory = (messages) => {
   return normalized;
 };
 
-const DEPRECATED_MODELS = new Set([
-  'gemini-1.5-flash',
-  'gemini-1.5-pro',
-  'gemini-2.0-flash',
-  'gemini-3.5-flash', // Deprecated per Google docs: auto-routed to gemini-3.6-flash
-  'gemini-flash-lite-latest',
-]);
-
-export const getPrimaryModel = () => (process.env.GEMINI_PRIMARY_MODEL || 'gemini-3.8-flash').trim();
+export const getPrimaryModel = () => (process.env.GEMINI_PRIMARY_MODEL || DEFAULT_GEMINI_PRIMARY_MODEL).trim();
 export const getFallbackModels = () =>
-  (process.env.GEMINI_FALLBACK_MODELS || 'gemini-3.6-flash,gemini-3.5-flash-lite')
+  (process.env.GEMINI_FALLBACK_MODELS || DEFAULT_GEMINI_FALLBACK_MODELS)
     .split(',')
     .map((m) => m.trim())
-    .filter((m) => Boolean(m) && !DEPRECATED_MODELS.has(m));
+    .filter((m) => Boolean(m) && !DEPRECATED_GEMINI_MODELS.has(m));
 
 export const getGeminiModels = () => {
   const primary = getPrimaryModel();
   const fallbacks = getFallbackModels();
   const candidates = [...new Set([primary, ...fallbacks])].filter(
-    (m) => Boolean(m) && !DEPRECATED_MODELS.has(m)
+    (m) => Boolean(m) && !DEPRECATED_GEMINI_MODELS.has(m)
   );
   if (candidates.length === 0) {
     const err = new Error(`DEPRECATED_OR_EMPTY_MODELS: Primary model "${primary}" is deprecated and no valid fallbacks are configured.`);
@@ -236,7 +233,12 @@ export const generateWithModelFallback = async ({
   maxAttemptsPerModel = null,
   totalBudgetMs = null,
   allowMockFallback = true,
+  signal = null,
 }) => {
+  const createAbortError = () => Object.assign(new Error('AI request cancelled by client'), { code: 'REQUEST_ABORTED' });
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
   let genAI;
   try {
     if (allowMockFallback && process.env.NODE_ENV === 'test' && process.env.MOCK_AI === 'true') {
@@ -353,6 +355,9 @@ export const generateWithModelFallback = async ({
     const maxAttempts = maxAttemptsPerModel ?? (hasRemainingModels ? 2 : 3);
 
     while (attempts < maxAttempts) {
+      if (signal?.aborted) {
+        throw createAbortError();
+      }
       let attemptTimeout = modelIdx === 0 && firstModelTimeoutMs ? firstModelTimeoutMs : timeoutMs;
       if (deadlineAt !== null) {
         const remainingMs = deadlineAt - Date.now();
@@ -367,7 +372,11 @@ export const generateWithModelFallback = async ({
       }
 
       let timerId = null;
+      let onAbort = null;
       try {
+        if (signal?.aborted) {
+          throw createAbortError();
+        }
         const genConfig = buildGenerationConfig(modelName, { json });
         const model = genAI.getGenerativeModel({
           model: modelName,
@@ -381,7 +390,13 @@ export const generateWithModelFallback = async ({
           }
           return model.generateContent(parts || prompt);
         };
-        const result = await Promise.race([
+        const abortPromise = signal
+          ? new Promise((_, reject) => {
+              onAbort = () => reject(createAbortError());
+              signal.addEventListener('abort', onAbort, { once: true });
+            })
+          : null;
+        const races = [
           invokeGeneration(),
           new Promise((_, reject) => {
             timerId = setTimeout(() => {
@@ -390,8 +405,11 @@ export const generateWithModelFallback = async ({
               reject(timeoutErr);
             }, attemptTimeout);
           }),
-        ]);
+          ...(abortPromise ? [abortPromise] : []),
+        ];
+        const result = await Promise.race(races);
         if (timerId) clearTimeout(timerId);
+        if (onAbort && signal) signal.removeEventListener('abort', onAbort);
 
         const text = extractGeminiText(result.response);
         if (!text) {
@@ -419,6 +437,10 @@ export const generateWithModelFallback = async ({
         return { text, parsed, result, modelName };
       } catch (error) {
         if (timerId) clearTimeout(timerId);
+        if (onAbort && signal) signal.removeEventListener('abort', onAbort);
+        if (error?.code === 'REQUEST_ABORTED' || signal?.aborted) {
+          throw error?.code === 'REQUEST_ABORTED' ? error : createAbortError();
+        }
         attempts++;
         const errMsg = sanitizeAiErrorMessage(error.message || '');
         const lowerErr = errMsg.toLowerCase();
@@ -604,6 +626,12 @@ export const sendChatMessage = async (req, res) => {
     let usageTokens = 0;
     let modelUsed = getPrimaryModel();
 
+    const abortController = new AbortController();
+    const onClientClose = () => {
+      if (!res?.writableFinished && !res?.writableEnded) abortController.abort();
+    };
+    res?.on?.('close', onClientClose);
+
     try {
       const { text, result, modelName } = await generateWithModelFallback({
         systemInstruction: systemContext,
@@ -614,12 +642,21 @@ export const sendChatMessage = async (req, res) => {
         maxAttemptsPerModel: 1,
         totalBudgetMs,
         allowMockFallback: false,
+        signal: abortController.signal,
       });
       aiResponse = String(text || '').trim();
       usageTokens = result?.response?.usageMetadata?.totalTokenCount || 0;
       modelUsed = modelName || modelUsed;
     } catch (aiErr) {
       const code = aiErr.code || 'AI_SERVICE_UNAVAILABLE';
+      if (code === 'REQUEST_ABORTED') {
+        if (res?.writableEnded || res?.destroyed) return;
+        return res.status(499).json({
+          success: false,
+          code,
+          message: 'AI Coach request was cancelled.',
+        });
+      }
       console.warn(`[ai] sendChatMessage failed (${code}): ${sanitizeAiErrorMessage(aiErr.message)}`);
 
       if (code === 'GEMINI_API_KEY_NOT_CONFIGURED') {
@@ -648,6 +685,9 @@ export const sendChatMessage = async (req, res) => {
         code,
         message: 'AI Coach service is temporarily unavailable. Your conversation history was preserved — please retry.',
       });
+    } finally {
+      if (typeof res?.off === 'function') res.off('close', onClientClose);
+      else if (typeof res?.removeListener === 'function') res.removeListener('close', onClientClose);
     }
 
     if (!aiResponse) {

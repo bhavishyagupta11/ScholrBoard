@@ -1,4 +1,15 @@
 import dotenv from 'dotenv';
+import {
+  DEPRECATED_GEMINI_MODELS,
+  DEFAULT_GEMINI_PRIMARY_MODEL,
+  DEFAULT_GEMINI_FALLBACK_MODELS,
+} from './geminiModels.js';
+
+export {
+  DEPRECATED_GEMINI_MODELS,
+  DEFAULT_GEMINI_PRIMARY_MODEL,
+  DEFAULT_GEMINI_FALLBACK_MODELS,
+};
 
 dotenv.config({ path: new URL('../.env', import.meta.url) });
 
@@ -40,17 +51,9 @@ export function validateWeights(weights, label = 'Methodology') {
 }
 
 // ─── STARTUP GEMINI MODEL VALIDATION (V13 Part 16 & Part 27 Phase 1) ─────────
-const DEPRECATED_GEMINI_MODELS = new Set([
-  'gemini-1.5-flash',
-  'gemini-1.5-pro',
-  'gemini-2.0-flash',
-  'gemini-3.5-flash', // Deprecated per Google docs: auto-routed to gemini-3.6-flash
-  'gemini-flash-lite-latest',
-]);
-
 export function validateGeminiModels() {
-  const primary = (process.env.GEMINI_PRIMARY_MODEL || 'gemini-3.8-flash').trim();
-  const fallbacks = (process.env.GEMINI_FALLBACK_MODELS || 'gemini-3.6-flash,gemini-3.5-flash-lite')
+  const primary = (process.env.GEMINI_PRIMARY_MODEL || DEFAULT_GEMINI_PRIMARY_MODEL).trim();
+  const fallbacks = (process.env.GEMINI_FALLBACK_MODELS || DEFAULT_GEMINI_FALLBACK_MODELS)
     .split(',')
     .map((m) => m.trim())
     .filter(Boolean);
@@ -87,11 +90,11 @@ export async function verifyGeminiModelsLive() {
     const data = await res.json();
     const available = new Set((data.models || []).map((m) => m.name.replace('models/', '')));
 
-    const primary = (process.env.GEMINI_PRIMARY_MODEL || 'gemini-3.8-flash').trim();
-    const fallbacks = (process.env.GEMINI_FALLBACK_MODELS || 'gemini-3.6-flash,gemini-3.5-flash-lite')
+    const primary = (process.env.GEMINI_PRIMARY_MODEL || DEFAULT_GEMINI_PRIMARY_MODEL).trim();
+    const fallbacks = (process.env.GEMINI_FALLBACK_MODELS || DEFAULT_GEMINI_FALLBACK_MODELS)
       .split(',')
       .map((m) => m.trim())
-      .filter(Boolean);
+      .filter((m) => Boolean(m) && !DEPRECATED_GEMINI_MODELS.has(m));
 
     const primaryStatus = available.has(primary) ? 'VALID' : 'NOT_FOUND';
     console.log(`[startup] GEMINI primary: ${primary} (${primaryStatus})`);

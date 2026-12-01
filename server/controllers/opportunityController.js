@@ -386,9 +386,13 @@ export const getMatchingOpportunities = async (req, res) => {
       if (!deadlineEval.isOpenForApplication) {
         plainOp.isEligible = false;
         plainOp.ineligibilityReason = deadlineEval.reason || 'Application deadline has passed';
+        plainOp.advisoryVerificationPending = false;
+        plainOp.pendingVerificationFields = [];
       } else {
         plainOp.isEligible = evaluation.eligible;
         plainOp.ineligibilityReason = evaluation.reason;
+        plainOp.advisoryVerificationPending = Boolean(evaluation.advisoryVerificationPending);
+        plainOp.pendingVerificationFields = evaluation.pendingVerificationFields || [];
       }
 
       return plainOp;

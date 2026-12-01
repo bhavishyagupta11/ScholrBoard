@@ -1095,7 +1095,13 @@ export function AdminPlacementDashboard() {
                           app.status === 'Interview Scheduled' ? 'badge-purple' :
                           app.status === 'Interviewed' ? 'badge-orange' : 'badge-yellow'
                         }`}>{app.status}</span>
-                        {app.eligibilityReviewRequired && <span className="badge badge-yellow">Historical eligibility requires review</span>}
+                        {app.eligibilityReviewRequired && (
+                          <span className="badge badge-yellow">
+                            {app.eligibilitySnapshot?.policyVersion === 1
+                              ? 'Advisory verification pending review'
+                              : 'Historical eligibility requires review'}
+                          </span>
+                        )}
                         
                         {app.resumeUrl && (
                           <button
@@ -1220,7 +1226,13 @@ export function AdminPlacementDashboard() {
                           app.status === 'Selected' ? 'badge-green' :
                           app.status === 'Rejected' ? 'badge-red' : 'badge-yellow'
                         }`}>{app.status}</span>
-                        {app.eligibilityReviewRequired && <span className="badge badge-yellow">Historical eligibility requires review</span>}
+                        {app.eligibilityReviewRequired && (
+                          <span className="badge badge-yellow">
+                            {app.eligibilitySnapshot?.policyVersion === 1
+                              ? 'Advisory verification pending review'
+                              : 'Historical eligibility requires review'}
+                          </span>
+                        )}
                         
                         <div className="flex gap-2">
                           {app.incomeCertificateUrl && (

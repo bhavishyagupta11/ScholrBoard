@@ -6,9 +6,9 @@
 <style>html{color:#172438;font:16px/1.5 system-ui}body{max-width:1500px;margin:2rem auto;padding:0 1.3rem}h1,h2{line-height:1.2}h2{margin-top:2rem}table{border-collapse:collapse;width:100%;font-size:.9rem}th,td{vertical-align:top;text-align:left;padding:.6rem;border:1px solid #adb9c5}th{background:#e7eef6}tr:nth-child(even){background:#f5f8fa}td:nth-child(4){font-weight:700}.FAIL{color:#941f1c}.FIXED,.PASS{color:#175934}.BLOCKED{color:#815502}summary{cursor:pointer;font-weight:650}.inventory td{white-space:pre-line}.wide{overflow-x:auto}.wide table{min-width:950px}li{margin:.25rem 0}code{overflow-wrap:anywhere}@media print{body{max-width:none;padding:0;font-size:10pt}.wide{overflow:visible}.wide table{min-width:0}thead{display:table-header-group}tr{break-inside:avoid}table{font-size:8pt}}</style>
 <main>
 <h1>ScholrBoard functional audit</h1>
-<aside><h2>Release follow-up · 30 November 2026 (V14 Stabilization)</h2>
-<p><strong>Production approval is blocked on external prerequisites (`release/v14-stabilization` ready; `main` untouched).</strong> After reconciling V13 analytics/filter fixes, AI Coach multi-model failover &amp; chat state hardening, `AuthContext` logout/cache race fixes, Admin universal `AcademicReview`/`DocumentReview` panels, `ResumeAnalyzerPage` refresh/error guards, `Activity`/`OD` 4xx status preservation, legacy certificate URL matching, GPA scale UI parity, paused document erasure state, sensitive-file regex scanning, responsive grid overflow (`320px–1440px`), and Windows loopback replica-set test runners (`with-disposable-replica.mjs`), local post-edit verification passed: <strong>0</strong> working-tree sensitive findings, client lint (`0` errors, `9` pre-existing hook warnings) &amp; build (`2717` modules), <strong>274/274</strong> server unit tests, <strong>114/116</strong> server integration tests (2 skipped: live GitHub `Integration 3.7` unverified without `GITHUB_TOKEN`; live LeetCode proxy `Integration 4.9` HTTP 429), and <strong>93/93</strong> Playwright Chromium E2E tests across all 17 specs (`--retries=0`). Staging execution, Render/Vercel/Atlas console verification, historical Git cleanup, and external provider gates remain open. See the <a href="release-readiness.md">release readiness and incident record</a> for full details.</p></aside>
-<p>25–27 November 2026 · Student, faculty, coordinator and admin portals</p>
+<aside><h2>Release follow-up · 1 December 2026 (V14 Stabilization)</h2>
+<p><strong>Production approval is blocked on external prerequisites (`release/v14-stabilization` ready locally; `main` untouched).</strong> After reconciling V13 analytics/filter fixes, AI Coach multi-model failover (`gemini-3.5-flash-lite`, `gemini-3-flash-preview`, `gemini-3.1-flash-lite`, `gemini-2.5-flash`, `gemini-3.6-flash` while retiring 404 `gemini-2.5-flash-lite`) &amp; client-disconnect cancellation, `AuthContext` logout/cache race fixes, Admin universal `AcademicReview`/`DocumentReview` panels, `eligibilityService.js` advisory-flag propagation, `ResumeAnalyzerPage` refresh/error guards, `Activity`/`OD` 4xx preservation, legacy certificate matching, GPA scale parity, paused document erasure state, sensitive-file regex scanning, responsive `min-w-0` grids, and loopback replica runners (`with-disposable-replica.mjs`), post-edit local verification passed: <strong>0</strong> working-tree sensitive findings, client ESLint (`0` errors, `9` pre-existing hook warnings) &amp; Vite build (`2717` modules), <strong>276/276</strong> server unit tests, <strong>7/7</strong> V14/legacy readiness &amp; advisory HTTP integration tests (and <strong>114/116</strong> full integration tests at `20ac478` with 2 skipped: `Integration 3.7` &amp; `4.9`), and <strong>10/10</strong> targeted Chromium E2E tests (after <strong>93/93</strong> full E2E baseline at `20ac478`, `--retries=0`). Staging execution, hosted AI Coach live check, Render/Vercel/Atlas console verification, historical Git cleanup, and external provider gates remain open. See the <a href="release-readiness.md">release readiness and incident record</a> for full details.</p></aside>
+<p><strong>Historical Baseline Notice:</strong> The 25–27 November 2026 66-row matrix below is preserved strictly as a historical audit record. Findings superseded locally by V14 stabilization (AI Coach timeout/failover, analytics `Needs Revision`/archival filtering, universal Admin academic verification, GPA-scale parity, mobile overflow, and local replica test coverage) are summarized in the <a href="#v14-summary">V14 Stabilization &amp; Reconciliation Summary</a> below.</p>
 <h2>Release assessment</h2>
 <p>The local workflows for academic updates, approvals, ticket replies, placements, scores and documents completed across roles. The hosted student portal returned HTTP 500 on a PDF extraction request on 25 November. Its deployed cause and release status remain unverified. Production sign-off remains open.</p>
 <h2>Results</h2>
@@ -31,7 +31,7 @@
 <p>The hosted QA student registered through the student tab. The public frontend returned HTTP 200 again on 27 November. A fresh sign-in with the same protected bgupta credential also retrieved its student profile. Local verification used the built React frontend, Express API, MongoDB replica set and synthetic accounts. Real Cloudinary and Gemini requests used synthetic documents. Controlled provider failures and scoring fixtures ran separately.</p>
 <p>The live QA account and approved support ticket remain. The on-duty form required an assigned faculty member. Academic values and the test portfolio URL were restored in the explicitly checked local workflows. No complete before/after snapshot exists for the hosted QA account. Synthetic external document assets may remain in Cloudinary.</p>
 <p>During a 27 November browser setup attempt, the test reset helper loaded the configured remote scholrboard_test database and reported clearing 15 test collections. The helper enforced the test database name. The logs provide no prior document counts, and restoration of that test data could not be verified. The final browser and backend runs used explicitly pinned, separate loopback databases.</p>
-<h2>Functional results</h2>
+<h2>Functional results (Historical 25–27 November 2026 Matrix)</h2>
 <div class="wide">
 <table>
 <thead>
@@ -958,41 +958,41 @@ PATCH /api/tracks/set</td>
 </table>
 </div>
 </details>
-<h2>V14 Stabilization &amp; Reconciliation Summary (30 November 2026)</h2>
-<p>Executed on stabilization branch <code>release/v14-stabilization</code> (base <code>4b1f1b6f5b9da28b3754be5147cd64da0bf8b8d2</code>; source SHA-256 <code>480f443f0e244fb276f94c389bcf64f9cac073f4ec51741866a4004410a35bf</code> across <code>388</code> source files).</p>
+<h2 id="v14-summary">V14 Stabilization &amp; Reconciliation Summary (30 November – 1 December 2026)</h2>
+<p>Executed on stabilization branch <code>release/v14-stabilization</code> (base <code>4b1f1b6f5b9da28b3754be5147cd64da0bf8b8d2</code>; 1 December source SHA-256 <code>42211def22395afd9a48dd428e9f6a516ad4ff73dad2166a2c7cf5542a40c43f</code> across <code>389</code> source files, excluding <code>docs/</code>).</p>
 <div class="wide">
 <table>
 <thead>
 <tr>
 <th scope="col">Workstream</th>
-<th scope="col">Root Cause Resolved</th>
-<th scope="col">Verification Result</th>
+<th scope="col">Root Cause &amp; Scope Resolved</th>
+<th scope="col">Explicit Environment &amp; Verification Result</th>
 <th scope="col">Status</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td>AI Coach &amp; Gemini Failover</td>
-<td>Primary <code>gemini-3.8-flash</code> repeated retries/timeouts (&gt;45s), mock fallback saved as chat history, <code>AIChatPage</code> greeting effect resetting active chats on profile updates, and retry duplicating user turns.</td>
-<td>Unit tests (<code>aiCoachV14.unit.test.js</code>), integration transaction checks, E2E <code>v14_stabilization.spec.js</code>, and live Gemini checks (Deloitte HCE <code>19.26s</code>, DSA <code>5.11s</code> via <code>gemini-3.5-flash-lite</code>).</td>
+<td>AI Coach &amp; Gemini Model Config</td>
+<td><code>gemini-3.8-flash</code> &amp; <code>gemini-3.6-flash</code> are valid IDs capped at 20 RPD on Free Tier (<code>429</code>); <code>gemini-2.5-flash-lite</code> is retired (<code>404</code>, blocked in <code>DEPRECATED_GEMINI_MODELS</code>); extracted pure <code>geminiModels.js</code>, expanded fallback chain (<code>gemini-3.5-flash-lite, gemini-3-flash-preview, gemini-3.1-flash-lite, gemini-2.5-flash, gemini-3.6-flash</code>), and wired HTTP client-close cancellation (<code>499</code>) in <code>aiController.js</code>.</td>
+<td>Verified locally (unit tests <code>276/276</code>, integration tx checks, E2E <code>v14_stabilization</code>, live Google Gemini Deloitte HCE <code>5864ms</code> / <code>2892</code> chars via <code>gemini-3.5-flash-lite</code>). Hosted Vercel/Render AI Coach remains unverified until deploy.</td>
 <td class="PASS">VERIFIED LOCALLY</td>
 </tr>
 <tr>
-<td>V13 Analytics &amp; Test Filters</td>
-<td><code>StudentDashboardCharts.jsx</code> collapsed <code>Rejected</code> into <code>Needs Revision</code>; analytics summaries omitted <code>Needs Revision</code> &amp; coordinator <code>isArchived</code> filter; <code>NODE_ENV=test</code> bypassed <code>TEST_EMAIL_REGEX</code>.</td>
-<td>Unit &amp; integration assertions plus E2E Admin Analytics &amp; Faculty Approvals UI verification.</td>
+<td>Readiness Eligibility &amp; Rollout Policy</td>
+<td>Confirmed <code>final_production_smoke_test</code> &amp; <code>manual_acceptance_walkthrough</code> fixture cutoffs (<code>25</code>) do not weaken production eligibility; fixed <code>eligibilityService.js</code> dropping <code>advisoryVerificationPending</code>, exposed flag in <code>opportunityController.js</code>, clarified <code>AdminPlacementDashboard.jsx</code> review badge.</td>
+<td>Verified locally (deterministic unit boundary tests <code>&lt;, ===, &gt;</code> and real Express HTTP + MongoDB replica integration test proving HTTP <code>400</code> rejection on direct apply, real downward/upward PRS recalculation sync, and <code>advisory</code> <code>policyVersion: 1</code>). Live Atlas read-only check timed out (<code>10000ms</code>).</td>
 <td class="PASS">VERIFIED LOCALLY</td>
 </tr>
 <tr>
-<td>Code Review Findings A–I &amp; UI Polish</td>
-<td>Admin universal <code>AcademicReview</code>/<code>DocumentReview</code> in <code>AdminAdvisors.jsx</code>; <code>verifyAcademics</code> 400/403/404 guards; two-stage <code>ACADEMIC_VERIFICATION_ENFORCEMENT</code>; <code>ResumeAnalyzerPage</code> refresh/error/deletion state; <code>Activity</code>/<code>OD</code> 4xx status preservation; legacy certificate <code>credentialUrl</code> matching; <code>check-sensitive-files.py</code> regex fix; GPA scale UI/label parity; paused document erasure mode; <code>AuthContext</code> logout/rehydration race; mobile <code>min-w-0</code> responsive grid fix; native Windows replica runner.</td>
-<td>Client lint (`0` errors, `9` pre-existing warnings) &amp; build, <code>274/274</code> unit tests, <code>114/116</code> integration tests (<code>2</code> external skips), <code>93/93</code> Playwright E2E tests (<code>--retries=0</code>), and <code>0</code> working-tree sensitive scan hits.</td>
+<td>V13 Analytics, Filters, Auth Race &amp; Review Findings A–I</td>
+<td><code>StudentDashboardCharts.jsx</code>, <code>analyticsController.js</code>, <code>testFilters.js</code>, <code>AdminAdvisors.jsx</code>, <code>ResumeAnalyzerPage.jsx</code>, <code>activityController.js</code>/<code>odController.js</code>, <code>extractCertificate</code>, <code>check-sensitive-files.py</code>, GPA scale parity, paused erasure state, <code>AuthContext.jsx</code> race guard, responsive <code>min-w-0</code> grids, <code>with-disposable-replica.mjs</code>.</td>
+<td>Verified locally: client ESLint (<code>0</code> errors, <code>9</code> warnings) &amp; build (<code>2717</code> modules); <code>276/276</code> server unit tests; <code>7/7</code> V14/legacy integration tests (and <code>114/116</code> full baseline at <code>20ac478</code>); <code>10/10</code> targeted E2E (and <code>93/93</code> full E2E at <code>20ac478</code>, <code>--retries=0</code>); <code>0</code> working-tree scanner findings.</td>
 <td class="PASS">VERIFIED LOCALLY</td>
 </tr>
 <tr>
-<td>Production Cutover &amp; External Gates</td>
-<td>Missing <code>GITHUB_TOKEN</code>, LeetCode proxy HTTP 429, no Render/Vercel/Atlas console access (<code>vercel</code> CLI token invalid), unconfigured <code>scholrboard-staging-qa</code> secrets/mailbox, historical git blobs (<code>3</code> scan hits), and owner sign-offs on Incident A/B &amp; verification rollout.</td>
-<td>Live external checks partial/unverified; <code>main</code> kept untouched locally; no shared-DB write or production deploy executed.</td>
+<td>Hosted Production, Staging &amp; Incidents</td>
+<td>Missing <code>GITHUB_TOKEN</code>, LeetCode proxy <code>429</code>, no Render/Vercel/Atlas console or CLI auth, unprovisioned <code>scholrboard-staging-qa</code> secrets/vars &amp; QA mailbox, TLS failure reaching <code>scholrboard.onrender.com</code> &amp; Atlas timeout, historical reachable Git blobs (<code>server/users_prod_backup.json</code>, <code>07e55f3:valid-pdf.pdf</code>, <code>client/src/config/firebase.js</code>, synthetic URIs in <code>740c938:scorePersistence.unit.test.js</code>), and owner rollout/Incident A sign-offs.</td>
+<td>Hosted staging/prod deploy and live external integrations remain unverified; <code>main</code> kept untouched locally.</td>
 <td class="BLOCKED">BLOCKED (EXTERNAL)</td>
 </tr>
 </tbody>
