@@ -29,6 +29,41 @@ const maskString = (str) => {
   return `${str.substring(0, 2)}${'*'.repeat(Math.max(4, str.length - 2))}`;
 };
 
+const extractEmailAddress = (recipient) => {
+  const raw = String(recipient || '').trim();
+  const bracketMatch = raw.match(/<([^<>]+)>/);
+  return (bracketMatch ? bracketMatch[1] : raw).trim().toLowerCase();
+};
+
+export const getAllowedEmailRecipients = () => {
+  const raw = process.env.EMAIL_ALLOWED_RECIPIENTS;
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const entries = raw
+    .split(/[\s,;]+/)
+    .map((entry) => extractEmailAddress(entry))
+    .filter(Boolean);
+  return entries.length > 0 ? new Set(entries) : null;
+};
+
+export const filterAllowedEmailRecipients = (recipients) => {
+  const list = (Array.isArray(recipients) ? recipients : [recipients]).filter(Boolean).map(String);
+  const allowedSet = getAllowedEmailRecipients();
+  if (!allowedSet) {
+    return { allowed: list, blocked: [] };
+  }
+  const allowed = [];
+  const blocked = [];
+  for (const recipient of list) {
+    const normalized = extractEmailAddress(recipient);
+    if (normalized && allowedSet.has(normalized)) {
+      allowed.push(recipient);
+    } else {
+      blocked.push(recipient);
+    }
+  }
+  return { allowed, blocked };
+};
+
 // ─── Resend Client Singleton ──────────────────────────────────────────────────
 
 let _resendClient = null;
@@ -57,7 +92,21 @@ export const isEmailConfigured = () => {
  * @returns {Promise<{ delivered: boolean, messageId?: string, error?: string }>}
  */
 export const sendEmail = async (options) => {
-  const client = getResendClient();
+  const { allowed: toList, blocked: blockedList } = filterAllowedEmailRecipients(options.to);
+  if (blockedList.length > 0) {
+    console.warn(
+      '[EmailService] Blocked %d outbound recipient(s) outside EMAIL_ALLOWED_RECIPIENTS allowlist.',
+      blockedList.length
+    );
+  }
+  if (toList.length === 0) {
+    if (blockedList.length > 0) {
+      return { delivered: false, blocked: true, error: 'RECIPIENT_NOT_ALLOWLISTED' };
+    }
+    return { delivered: false, error: 'MISSING_RECIPIENT' };
+  }
+
+  const client = options.resendClient || getResendClient();
   if (!client) {
     const errMessage = 'Resend client not configured (RESEND_API_KEY missing in environment).';
     console.warn(`[EmailService] ${errMessage}`);
@@ -67,8 +116,6 @@ export const sendEmail = async (options) => {
   const fromName = process.env.FROM_NAME || 'ScholrBoard';
   const fromEmail = process.env.FROM_EMAIL || 'noreply@futuremedia.bullishpath.in';
   const fromHeader = options.from || `${fromName} <${fromEmail}>`;
-
-  const toList = Array.isArray(options.to) ? options.to : [options.to];
 
   console.log('[EmailService] Outbound Email Trace:');
   console.log('  - Provider:   Resend HTTPS REST API (Port 443)');
@@ -234,11 +281,19 @@ export const sendTicketNotification = async (data) => {
  * @param {Object} data - { to, name, resetUrl, expiresInMinutes }
  * @returns {Promise<{ success: boolean, messageId?: string, error?: string }>}
  */
-export const sendPasswordResetEmail = async ({ to, name, resetUrl, expiresInMinutes = 15 }) => {
+export const sendPasswordResetEmail = async ({ to, name, resetUrl, expiresInMinutes = 15, resendClient } = {}) => {
   try {
     console.log('[PASSWORD RESET] Email send attempt started');
 
-    const client = getResendClient();
+    if (to) {
+      const { allowed: allowedTo, blocked: blockedTo } = filterAllowedEmailRecipients(to);
+      if (blockedTo.length > 0 || allowedTo.length === 0) {
+        console.warn('[PASSWORD RESET] Blocked password reset email outside EMAIL_ALLOWED_RECIPIENTS allowlist');
+        return { success: false, blocked: true, error: 'RECIPIENT_NOT_ALLOWLISTED' };
+      }
+    }
+
+    const client = resendClient || getResendClient();
     if (!client) {
       console.warn('[PASSWORD RESET] Email send failed: Resend client not configured (RESEND_API_KEY missing in environment)');
       return { success: false, error: 'RESEND_NOT_CONFIGURED' };

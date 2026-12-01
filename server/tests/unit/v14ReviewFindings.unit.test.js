@@ -25,6 +25,17 @@ import { DEFAULT_GEMINI_FALLBACK_MODELS } from '../../config/geminiModels.js';
 import { processDeletion, processDueDeletions } from '../../services/documentDeletion.js';
 import { setGeminiClientFactoryForTest, extractCertificate, sendChatMessage } from '../../controllers/aiController.js';
 import { documentBufferCache } from '../../utils/documentBufferCache.js';
+import { documentPublicId } from '../../services/documentAssets.js';
+import {
+  extractDocumentOwnerId,
+  getCloudinaryFolderRoot,
+  matchCloudinaryDocumentPath,
+} from '../../utils/cloudinaryHelper.js';
+import {
+  filterAllowedEmailRecipients,
+  sendEmail,
+  sendPasswordResetEmail,
+} from '../../services/emailService.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
@@ -436,5 +447,118 @@ describe('V14 Code-Review Findings A–H Verification', () => {
     assert.equal(openFourPt.eligible, true);
     const openNoGpa = evaluateScholarshipEligibility(user, { gpa: null, achievementPoints: 0 }, schOpen);
     assert.equal(openNoGpa.eligible, true);
+  });
+
+  it('Staging isolation: CLOUDINARY_FOLDER_PREFIX isolates upload folders and document matching', () => {
+    const origPrefix = process.env.CLOUDINARY_FOLDER_PREFIX;
+    const ownerId = '507f191e810c19729de860ea';
+    try {
+      delete process.env.CLOUDINARY_FOLDER_PREFIX;
+      assert.equal(getCloudinaryFolderRoot(), 'scholrmind');
+      assert.equal(
+        documentPublicId(`https://res.cloudinary.com/demo/raw/authenticated/v1/scholrmind/resumes/${ownerId}/cv.pdf`),
+        `scholrmind/resumes/${ownerId}/cv.pdf`
+      );
+      assert.equal(
+        extractDocumentOwnerId(`https://res.cloudinary.com/demo/raw/authenticated/v1/scholrmind/certificates/${ownerId}/cert.pdf`),
+        ownerId
+      );
+
+      process.env.CLOUDINARY_FOLDER_PREFIX = 'scholrmind-staging';
+      assert.equal(getCloudinaryFolderRoot(), 'scholrmind-staging');
+      assert.equal(
+        matchCloudinaryDocumentPath(`/demo/raw/authenticated/v1/scholrmind-staging/certificates/${ownerId}/cert.pdf`),
+        `scholrmind-staging/certificates/${ownerId}/cert.pdf`
+      );
+      assert.equal(
+        documentPublicId(`https://res.cloudinary.com/demo/image/authenticated/v1/scholrmind-staging/certificates/${ownerId}/cert.png`),
+        `scholrmind-staging/certificates/${ownerId}/cert`
+      );
+      assert.equal(
+        extractDocumentOwnerId(`https://res.cloudinary.com/demo/raw/authenticated/v1/scholrmind-staging/activity-proofs/${ownerId}/proof.pdf`),
+        ownerId
+      );
+      // Production prefix URLs must not match when staging prefix is active
+      assert.equal(
+        documentPublicId(`https://res.cloudinary.com/demo/raw/authenticated/v1/scholrmind/resumes/${ownerId}/prod.pdf`),
+        null
+      );
+      assert.equal(
+        extractDocumentOwnerId(`https://res.cloudinary.com/demo/raw/authenticated/v1/scholrmind/resumes/${ownerId}/prod.pdf`),
+        null
+      );
+
+      process.env.CLOUDINARY_FOLDER_PREFIX = '../../evil_folder!';
+      assert.equal(getCloudinaryFolderRoot(), 'evil_folder');
+    } finally {
+      if (origPrefix !== undefined) process.env.CLOUDINARY_FOLDER_PREFIX = origPrefix;
+      else delete process.env.CLOUDINARY_FOLDER_PREFIX;
+    }
+  });
+
+  it('Staging isolation: EMAIL_ALLOWED_RECIPIENTS restricts outbound email and password resets', async () => {
+    const origAllowlist = process.env.EMAIL_ALLOWED_RECIPIENTS;
+    const sentPayloads = [];
+    const fakeResend = {
+      emails: {
+        send: async (payload) => {
+          sentPayloads.push(payload);
+          return { data: { id: 'msg_test_1' } };
+        },
+      },
+    };
+    try {
+      delete process.env.EMAIL_ALLOWED_RECIPIENTS;
+      assert.deepEqual(filterAllowedEmailRecipients('anyone@example.com'), {
+        allowed: ['anyone@example.com'],
+        blocked: [],
+      });
+
+      process.env.EMAIL_ALLOWED_RECIPIENTS = 'qa.student@example.edu, qa.admin@example.edu';
+      const blockedSend = await sendEmail({
+        to: 'outside.user@example.com',
+        subject: 'Blocked test',
+        html: '<p>Test</p>',
+        resendClient: fakeResend,
+      });
+      assert.equal(blockedSend.delivered, false);
+      assert.equal(blockedSend.blocked, true);
+      assert.equal(blockedSend.error, 'RECIPIENT_NOT_ALLOWLISTED');
+      assert.equal(sentPayloads.length, 0);
+
+      const mixedSend = await sendEmail({
+        to: ['QA Student <QA.STUDENT@EXAMPLE.EDU>', 'outside@example.com'],
+        subject: 'Mixed test',
+        html: '<p>Allowed only</p>',
+        resendClient: fakeResend,
+      });
+      assert.equal(mixedSend.delivered, true);
+      assert.equal(sentPayloads.length, 1);
+      assert.deepEqual(sentPayloads[0].to, ['QA Student <QA.STUDENT@EXAMPLE.EDU>']);
+
+      const blockedReset = await sendPasswordResetEmail({
+        to: 'outside@example.com',
+        name: 'Outside',
+        resetUrl: 'https://staging.example.com/reset/abc',
+        resendClient: fakeResend,
+      });
+      assert.equal(blockedReset.success, false);
+      assert.equal(blockedReset.blocked, true);
+      assert.equal(blockedReset.error, 'RECIPIENT_NOT_ALLOWLISTED');
+      assert.equal(sentPayloads.length, 1);
+
+      const allowedReset = await sendPasswordResetEmail({
+        to: 'qa.student@example.edu',
+        name: 'QA Student',
+        resetUrl: 'https://staging.example.com/reset/abc',
+        resendClient: fakeResend,
+      });
+      assert.equal(allowedReset.success, true);
+      assert.equal(sentPayloads.length, 2);
+      assert.deepEqual(sentPayloads[1].to, ['qa.student@example.edu']);
+    } finally {
+      if (origAllowlist !== undefined) process.env.EMAIL_ALLOWED_RECIPIENTS = origAllowlist;
+      else delete process.env.EMAIL_ALLOWED_RECIPIENTS;
+    }
   });
 });

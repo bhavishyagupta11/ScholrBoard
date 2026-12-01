@@ -13,7 +13,7 @@ import Application from '../models/Application.js';
 import Activity from '../models/Activity.js';
 import OdRequest from '../models/OdRequest.js';
 import { validateResumeFile } from '../middleware/upload.js';
-import { generateSignedCloudinaryUrl } from '../utils/cloudinaryHelper.js';
+import { extractDocumentOwnerId, generateSignedCloudinaryUrl } from '../utils/cloudinaryHelper.js';
 import { documentBufferCache } from '../utils/documentBufferCache.js';
 import { resolveValidatedDocumentBuffer } from '../utils/documentDelivery.js';
 
@@ -441,9 +441,9 @@ export const proxyPdf = async (req, res) => {
     const withdrawn = mongoose.connection.readyState === 1 && ((await findAsset(rawUrl))?.withdrawn || await isWithdrawn(rawUrl));
     // 0.1 Cross-tenant authorization check for user-partitioned documents
     let resolvedOwnerId = null;
-    const userMatch = rawUrl.match(/(?:scholrmind|uploads)\/(?:resumes|certificates|activity-proofs)\/([a-f0-9]{24})/i);
-    if (userMatch) {
-      const targetUserId = userMatch[1].toLowerCase();
+    const matchedOwnerId = extractDocumentOwnerId(rawUrl);
+    if (matchedOwnerId) {
+      const targetUserId = matchedOwnerId.toLowerCase();
       resolvedOwnerId = targetUserId;
       if (!await mayReadDocument(req.user, targetUserId)) {
         return res.status(403).send('Forbidden: You are not authorized to view another user\'s document');

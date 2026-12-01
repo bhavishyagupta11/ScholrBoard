@@ -37,7 +37,7 @@ import {
 } from '../services/resumeScoringService.js';
 import { recalculateAndSavePlacementScore } from '../services/placementReadinessService.js';
 import { sha256, canonicalJSON } from '../services/scorePersistence.js';
-import { generateSignedCloudinaryUrl } from '../utils/cloudinaryHelper.js';
+import { extractDocumentOwnerId, generateSignedCloudinaryUrl } from '../utils/cloudinaryHelper.js';
 import { documentBufferCache } from '../utils/documentBufferCache.js';
 import { resolveValidatedDocumentBuffer, inspectCloudinaryFailure } from '../utils/documentDelivery.js';
 import { createRequire } from 'module';
@@ -1491,8 +1491,8 @@ export const extractCertificate = async (req, res) => {
     const asset = mongoose.connection.readyState === 1 ? await findAsset(fileUrl) : null;
     if (mongoose.connection.readyState === 1 && (asset?.withdrawn || await isWithdrawn(fileUrl))) return res.status(410).json({ success: false, message: 'Certificate was withdrawn' });
     // Cross-tenant isolation check when user-partitioned path is present
-    const userMatch = fileUrl.match(/(?:scholrmind|uploads)\/(?:resumes|certificates|activity-proofs)\/([a-f0-9]{24})/i);
-    if (userMatch && userMatch[1].toLowerCase() !== req.user._id.toString().toLowerCase()) {
+    const matchedOwnerId = extractDocumentOwnerId(fileUrl);
+    if (matchedOwnerId && matchedOwnerId.toLowerCase() !== req.user._id.toString().toLowerCase()) {
       return res.status(403).json({ success: false, message: 'Forbidden: You are not authorized to extract another user\'s certificate' });
     }
 

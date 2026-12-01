@@ -12,6 +12,7 @@
  *   - Files are private on Cloudinary by default
  */
 import { registerDocumentAsset } from '../services/documentAssets.js';
+import { getCloudinaryFolderRoot } from '../utils/cloudinaryHelper.js';
 import multer from 'multer';
 import { v2 as cloudinary } from 'cloudinary';
 import fs from 'node:fs/promises';
@@ -54,7 +55,11 @@ const extensionFor = (file) => {
 
 const saveLocalUpload = async (req, folder) => {
   const uploadRoot = path.resolve(process.cwd(), 'uploads');
-  const safeFolder = folder.replace(/^scholrmind\//, '').replace(/[^a-zA-Z0-9/_-]/g, '');
+  const folderRootPrefix = `${getCloudinaryFolderRoot()}/`;
+  const relativeFolder = folder.startsWith(folderRootPrefix)
+    ? folder.slice(folderRootPrefix.length)
+    : folder.replace(/^scholrmind\//, '');
+  const safeFolder = relativeFolder.replace(/[^a-zA-Z0-9/_-]/g, '');
   const targetDir = path.join(uploadRoot, safeFolder);
   await fs.mkdir(targetDir, { recursive: true });
 
@@ -169,7 +174,7 @@ export const uploadActivityProof = async (req, res, next) => {
   try {
     const result = await storeUpload(
       req,
-      `scholrmind/activity-proofs/${req.user._id}`,
+      `${getCloudinaryFolderRoot()}/activity-proofs/${req.user._id}`,
       { allowed_formats: ['jpg', 'jpeg', 'png', 'webp', 'pdf'] }
     );
     req.file.cloudinaryUrl      = result.secure_url;
@@ -405,7 +410,7 @@ export const uploadResumeToCloud = async (req, res, next) => {
     const isPdf = req.file.mimetype === 'application/pdf';
     const result = await storeUpload(
       req,
-      `scholrmind/resumes/${req.user._id}`,
+      `${getCloudinaryFolderRoot()}/resumes/${req.user._id}`,
       {
         resource_type: 'raw',
         type: 'authenticated', // Supported delivery type for private assets (prohibits unrestricted public CDN access)
@@ -428,7 +433,7 @@ export const uploadAvatarToCloud = async (req, res, next) => {
   try {
     const result = await storeUpload(
       req,
-      `scholrmind/avatars`,
+      `${getCloudinaryFolderRoot()}/avatars`,
       {
         transformation: [{ width: 400, height: 400, crop: 'fill', gravity: 'face' }],
         public_id: `avatar_${req.user._id}`,  // deterministic ID so old versions are replaced
@@ -460,7 +465,7 @@ export const uploadCertificateToCloud = async (req, res, next) => {
     const isPdf = req.file.mimetype === 'application/pdf';
     const result = await storeUpload(
       req,
-      `scholrmind/certificates/${req.user._id}`,
+      `${getCloudinaryFolderRoot()}/certificates/${req.user._id}`,
       { 
         resource_type: isPdf ? 'raw' : 'image',
         type: 'authenticated', // Private certificates must use authenticated delivery tier

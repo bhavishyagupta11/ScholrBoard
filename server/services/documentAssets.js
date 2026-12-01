@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import Deletion from '../models/DocumentDeletion.js';
 import Asset from '../models/DocumentAsset.js';
+import { matchCloudinaryDocumentPath } from '../utils/cloudinaryHelper.js';
 
 export async function registerDocumentAsset(file, owner, result) {
   if (!result.asset_id) return; // Local uploads and legacy files require a storage inventory.
@@ -17,9 +18,9 @@ export function documentPublicId(url) {
     const parsed = new URL(url);
     if (parsed.hostname !== 'res.cloudinary.com') return null;
     const pathname = decodeURIComponent(parsed.pathname);
-    const match = pathname.match(/\/(scholrmind\/(?:resumes|certificates)\/[^?#]+)/);
-    if (!match) return null;
-    return pathname.includes('/image/') ? match[1].replace(/\.[^/.]+$/, '') : match[1];
+    const matchedPath = matchCloudinaryDocumentPath(pathname);
+    if (!matchedPath) return null;
+    return pathname.includes('/image/') ? matchedPath.replace(/\.[^/.]+$/, '') : matchedPath;
   } catch { return null; }
 }
 
