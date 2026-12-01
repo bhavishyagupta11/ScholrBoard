@@ -164,6 +164,9 @@ export const getMatchingScholarships = async (req, res) => {
       const plainS = s.toObject();
       plainS.isEligible = evaluation.eligible;
       plainS.ineligibilityReason = evaluation.reason;
+      plainS.eligibilityCode = evaluation.code || null;
+      plainS.attestationPending = Boolean(evaluation.attestationPending);
+      plainS.pendingVerificationFields = evaluation.pendingVerificationFields || [];
 
       return plainS;
     });
@@ -210,16 +213,18 @@ export const applyToScholarship = async (req, res) => {
       return res.status(400).json({
         success: false,
         message: `Eligibility Check Failed: ${evaluation.reason}`,
+        ...(evaluation.code ? { code: evaluation.code } : {}),
       });
     }
 
     // Capture frozen snapshot
     const eligibilitySnapshot = {
-      cgpa: studentProfile.gpa || 0,
+      cgpa: studentProfile.gpa ?? 0,
+      gpaScale: studentProfile.gpaScale ?? null,
       department: req.user.department || '',
       achievementPoints: studentProfile.achievementPoints || 0,
       annualIncome: Number(annualIncome),
-      policyVersion: 2,
+      policyVersion: evaluation.attestationPending ? 1 : 2,
     };
 
     const application = await withTransaction(async (session) => {

@@ -41,6 +41,10 @@ const scholarshipApplicationSchema = new mongoose.Schema(
         type: Number,
         default: 0,
       },
+      gpaScale: {
+        type: Number,
+        default: null,
+      },
       policyVersion: {
         type: Number,
       },

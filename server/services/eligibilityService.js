@@ -2,7 +2,7 @@
  * eligibilityService.js — Automated Eligibility Matching Engine
  */
 
-import { academicEligibility } from './academicPolicy.js';
+import { academicEligibility, isVerified } from './academicPolicy.js';
 export const getTenPointGpa = (profile) =>
   profile?.gpaScale != null && profile.gpaScale !== 10 ? null : profile?.gpa ?? 0;
 
@@ -63,7 +63,7 @@ export const evaluatePlacementEligibility = (studentUser, studentProfile, opport
 export const evaluateScholarshipEligibility = (studentUser, studentProfile, scholarship, annualIncome = 0) => {
   const cgpa = getTenPointGpa(studentProfile);
   const department = studentUser.department || '';
-  const points = studentProfile.achievementPoints || 0;
+  const points = studentProfile?.achievementPoints || 0;
 
   const {
     minCGPA = 0.0,
@@ -72,9 +72,27 @@ export const evaluateScholarshipEligibility = (studentUser, studentProfile, scho
     maxAnnualIncome = null,
   } = scholarship.eligibility;
 
-  if (minCGPA > 0 && cgpa == null) return { eligible: false, reason: 'GPA equivalence review required' };
-  if (cgpa < minCGPA) {
-    return { eligible: false, reason: `GPA of ${cgpa.toFixed(2)} is below the minimum required ${minCGPA.toFixed(2)}` };
+  const hasVerifiedGpa = isVerified(studentProfile, 'gpa') && isVerified(studentProfile, 'gpaScale');
+  const attestationPending = minCGPA > 0 && !hasVerifiedGpa;
+
+  if (minCGPA > 0) {
+    if (studentProfile?.gpaScale != null && studentProfile.gpaScale !== 10) {
+      return {
+        eligible: false,
+        code: 'GPA_EQUIVALENCE_REVIEW',
+        reason: 'GPA equivalence review required',
+      };
+    }
+    if (studentProfile?.gpa == null) {
+      return {
+        eligible: false,
+        code: 'MISSING_GPA',
+        reason: 'GPA is not set on student profile',
+      };
+    }
+    if (cgpa < minCGPA) {
+      return { eligible: false, reason: `GPA of ${cgpa.toFixed(2)} is below the minimum required ${minCGPA.toFixed(2)}` };
+    }
   }
 
   if (eligibleDepartments.length > 0) {
@@ -94,5 +112,10 @@ export const evaluateScholarshipEligibility = (studentUser, studentProfile, scho
     return { eligible: false, reason: `Declared annual income (₹${annualIncome.toLocaleString()}) exceeds the limit of ₹${maxAnnualIncome.toLocaleString()}` };
   }
 
-  return { eligible: true, reason: null };
+  return {
+    eligible: true,
+    reason: null,
+    attestationPending,
+    pendingVerificationFields: attestationPending ? ['gpa', 'gpaScale'] : [],
+  };
 };

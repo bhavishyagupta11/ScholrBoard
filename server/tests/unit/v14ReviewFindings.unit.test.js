@@ -19,7 +19,7 @@ import { createOdRequest, updateOdRequest } from '../../controllers/odController
 import { verifyAcademics } from '../../controllers/profileController.js';
 import { getScholarshipApplications } from '../../controllers/scholarshipController.js';
 import { academicEligibility } from '../../services/academicPolicy.js';
-import { evaluatePlacementEligibility } from '../../services/eligibilityService.js';
+import { evaluatePlacementEligibility, evaluateScholarshipEligibility } from '../../services/eligibilityService.js';
 import { validateGeminiModels } from '../../config/env.js';
 import { DEFAULT_GEMINI_FALLBACK_MODELS } from '../../config/geminiModels.js';
 import { processDeletion, processDueDeletions } from '../../services/documentDeletion.js';
@@ -369,5 +369,66 @@ describe('V14 Code-Review Findings A–H Verification', () => {
       if (origPrimary !== undefined) process.env.GEMINI_PRIMARY_MODEL = origPrimary; else delete process.env.GEMINI_PRIMARY_MODEL;
       if (origFallback !== undefined) process.env.GEMINI_FALLBACK_MODELS = origFallback; else delete process.env.GEMINI_FALLBACK_MODELS;
     }
+  });
+
+  it('Scholarship eligibility enforces 10-point scale, rejects missing GPA, and tracks verification attestation', () => {
+    const user = { department: 'CSE' };
+    const schGated = { eligibility: { minCGPA: 7.5, eligibleDepartments: ['CSE'], minAchievementPoints: 0 } };
+    const schOpen = { eligibility: { minCGPA: 0, eligibleDepartments: ['CSE'], minAchievementPoints: 0 } };
+
+    // 1. Non-10 scale rejected explicitly with GPA_EQUIVALENCE_REVIEW when minCGPA > 0
+    const fourPt = evaluateScholarshipEligibility(user, { gpa: 3.9, gpaScale: 4, achievementPoints: 0 }, schGated);
+    assert.equal(fourPt.eligible, false);
+    assert.equal(fourPt.code, 'GPA_EQUIVALENCE_REVIEW');
+    assert.equal(fourPt.reason, 'GPA equivalence review required');
+
+    // 2. Missing GPA on 10-point or unset scale rejected cleanly (does not coerce null -> 0.00)
+    const missingGpa = evaluateScholarshipEligibility(user, { gpa: null, gpaScale: 10, achievementPoints: 0 }, schGated);
+    assert.equal(missingGpa.eligible, false);
+    assert.equal(missingGpa.code, 'MISSING_GPA');
+
+    // 3. Below minimum on 10-point scale rejected
+    const belowMin = evaluateScholarshipEligibility(user, { gpa: 7.4, gpaScale: 10, achievementPoints: 0 }, schGated);
+    assert.equal(belowMin.eligible, false);
+    assert.match(belowMin.reason, /7\.40.*below.*7\.50/);
+
+    // 4. Unverified (or only partially verified) 10-point GPA flags attestationPending
+    const unverified = evaluateScholarshipEligibility(user, { gpa: 8.8, gpaScale: 10, achievementPoints: 0 }, schGated);
+    assert.equal(unverified.eligible, true);
+    assert.equal(unverified.attestationPending, true);
+    assert.deepEqual(unverified.pendingVerificationFields, ['gpa', 'gpaScale']);
+
+    const verifiedBy = new mongoose.Types.ObjectId();
+    const verifiedAt = new Date();
+    const partial = evaluateScholarshipEligibility(user, {
+      gpa: 8.8,
+      gpaScale: 10,
+      achievementPoints: 0,
+      academicVerification: { gpa: { value: 8.8, verifiedBy, verifiedAt } },
+    }, schGated);
+    assert.equal(partial.eligible, true);
+    assert.equal(partial.attestationPending, true);
+
+    // 5. Verified gpa + gpaScale passes without pending attestation
+    const verified = evaluateScholarshipEligibility(user, {
+      gpa: 8.8,
+      gpaScale: 10,
+      achievementPoints: 0,
+      academicVerification: {
+        gpa: { value: 8.8, verifiedBy, verifiedAt },
+        gpaScale: { value: 10, verifiedBy, verifiedAt },
+      },
+    }, schGated);
+    assert.equal(verified.eligible, true);
+    assert.equal(verified.attestationPending, false);
+    assert.deepEqual(verified.pendingVerificationFields, []);
+
+    // 6. Zero minCGPA scholarship permits non-10 scale and unset GPA without pending attestation
+    const openFourPt = evaluateScholarshipEligibility(user, { gpa: 3.5, gpaScale: 4, achievementPoints: 0 }, schOpen);
+    assert.equal(openFourPt.eligible, true);
+    assert.equal(openFourPt.attestationPending, false);
+    const openNoGpa = evaluateScholarshipEligibility(user, { gpa: null, achievementPoints: 0 }, schOpen);
+    assert.equal(openNoGpa.eligible, true);
+    assert.equal(openNoGpa.attestationPending, false);
   });
 });

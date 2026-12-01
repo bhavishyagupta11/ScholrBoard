@@ -1214,7 +1214,10 @@ export function AdminPlacementDashboard() {
                         </div>
                         <div className="text-[11px] subtle mt-1 flex flex-wrap gap-x-3 gap-y-1">
                           <span>Dept: {app.studentId?.department}</span>
-                          <span>CGPA: {app.eligibilitySnapshot?.cgpa?.toFixed(2)}</span>
+                          <span>
+                            CGPA: {app.eligibilitySnapshot?.cgpa?.toFixed(2)}
+                            {app.eligibilitySnapshot?.gpaScale ? `/${app.eligibilitySnapshot.gpaScale}` : ' (10-pt assumed)'}
+                          </span>
                           <span>Points: {app.eligibilitySnapshot?.achievementPoints} pts</span>
                           <span className="text-green-400 font-semibold">Income: ₹{app.eligibilitySnapshot?.annualIncome?.toLocaleString()}</span>
                           <span>• Applied: {new Date(app.appliedAt).toLocaleDateString()}</span>
