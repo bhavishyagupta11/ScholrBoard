@@ -4,11 +4,13 @@ import {
   DEFAULT_GEMINI_PRIMARY_MODEL,
   DEFAULT_GEMINI_FALLBACK_MODELS,
 } from './geminiModels.js';
+import { getCloudinaryFolderRoot } from '../utils/cloudinaryFolder.js';
 
 export {
   DEPRECATED_GEMINI_MODELS,
   DEFAULT_GEMINI_PRIMARY_MODEL,
   DEFAULT_GEMINI_FALLBACK_MODELS,
+  getCloudinaryFolderRoot,
 };
 
 dotenv.config({ path: new URL('../.env', import.meta.url) });
@@ -151,17 +153,37 @@ export function logEnvPresence() {
     'CLOUDINARY_API_KEY',
     'CLOUDINARY_API_SECRET',
     'RESEND_API_KEY',
+    'CLOUDINARY_FOLDER_PREFIX',
+    'EMAIL_ALLOWED_RECIPIENTS',
+    'ADMIN_CONTACT_EMAIL',
+    'ACADEMIC_VERIFICATION_ENFORCEMENT',
+    'DOCUMENT_ERASURE_ENABLED',
   ];
 
   const summary = {};
   for (const k of keysToInspect) {
     if (k === 'NODE_ENV' || k === 'PORT' || k === 'GEMINI_PRIMARY_MODEL') {
       summary[k] = process.env[k] || 'unset';
+    } else if (k === 'CLOUDINARY_FOLDER_PREFIX') {
+      summary[k] = getCloudinaryFolderRoot();
+    } else if (k === 'EMAIL_ALLOWED_RECIPIENTS') {
+      const count = (process.env.EMAIL_ALLOWED_RECIPIENTS || '')
+        .split(/[\s,;]+/)
+        .map((entry) => entry.trim())
+        .filter((entry) => entry.includes('@')).length;
+      summary[k] = count > 0 ? `PRESENT(${count})` : 'UNSET';
+    } else if (k === 'ADMIN_CONTACT_EMAIL') {
+      summary[k] = process.env.ADMIN_CONTACT_EMAIL?.trim() ? 'PRESENT' : 'DEFAULT';
+    } else if (k === 'ACADEMIC_VERIFICATION_ENFORCEMENT') {
+      summary[k] = process.env.ACADEMIC_VERIFICATION_ENFORCEMENT === 'advisory' ? 'advisory' : 'enforced';
+    } else if (k === 'DOCUMENT_ERASURE_ENABLED') {
+      summary[k] = process.env.DOCUMENT_ERASURE_ENABLED === 'true' ? 'true' : 'paused';
     } else {
       summary[k] = process.env[k] ? 'PRESENT' : 'UNSET';
     }
   }
   console.log('[STARTUP] Environment Presence Summary:', JSON.stringify(summary));
+  return summary;
 }
 
 // Execute startup validations (fail-fast on fatal misconfiguration)

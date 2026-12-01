@@ -20,7 +20,7 @@ import { verifyAcademics } from '../../controllers/profileController.js';
 import { getScholarshipApplications } from '../../controllers/scholarshipController.js';
 import { academicEligibility } from '../../services/academicPolicy.js';
 import { evaluatePlacementEligibility, evaluateScholarshipEligibility } from '../../services/eligibilityService.js';
-import { validateGeminiModels } from '../../config/env.js';
+import { validateGeminiModels, logEnvPresence } from '../../config/env.js';
 import { DEFAULT_GEMINI_FALLBACK_MODELS } from '../../config/geminiModels.js';
 import { processDeletion, processDueDeletions } from '../../services/documentDeletion.js';
 import { setGeminiClientFactoryForTest, extractCertificate, sendChatMessage } from '../../controllers/aiController.js';
@@ -729,5 +729,77 @@ describe('V14 Code-Review Findings A–H Verification', () => {
       if (origAllowlist !== undefined) process.env.EMAIL_ALLOWED_RECIPIENTS = origAllowlist;
       else delete process.env.EMAIL_ALLOWED_RECIPIENTS;
     }
+  });
+
+  it('Staging diagnostics: logEnvPresence reports non-secret staging safeguard states without leaking secrets or emails', () => {
+    const origKeys = [
+      'CLOUDINARY_FOLDER_PREFIX',
+      'EMAIL_ALLOWED_RECIPIENTS',
+      'ADMIN_CONTACT_EMAIL',
+      'ACADEMIC_VERIFICATION_ENFORCEMENT',
+      'DOCUMENT_ERASURE_ENABLED',
+      'JWT_SECRET',
+      'MONGODB_URI',
+    ];
+    const snapshot = Object.fromEntries(origKeys.map((k) => [k, process.env[k]]));
+    const logs = [];
+    const origLog = console.log;
+    console.log = (...args) => logs.push(args.join(' '));
+
+    try {
+      process.env.CLOUDINARY_FOLDER_PREFIX = 'scholrmind-staging';
+      process.env.EMAIL_ALLOWED_RECIPIENTS = 'QA One <qa.one@example.edu>, qa.two@example.edu';
+      process.env.ADMIN_CONTACT_EMAIL = 'admin.secret@example.edu';
+      process.env.ACADEMIC_VERIFICATION_ENFORCEMENT = 'enforced';
+      delete process.env.DOCUMENT_ERASURE_ENABLED;
+      process.env.JWT_SECRET = 'super-secret-jwt-value';
+      process.env.MONGODB_URI = 'mongodb+srv://user:secretpass@cluster0.example.net/scholrboard_staging';
+
+      const summary = logEnvPresence();
+      assert.equal(summary.CLOUDINARY_FOLDER_PREFIX, 'scholrmind-staging');
+      assert.equal(summary.EMAIL_ALLOWED_RECIPIENTS, 'PRESENT(2)');
+      assert.equal(summary.ADMIN_CONTACT_EMAIL, 'PRESENT');
+      assert.equal(summary.ACADEMIC_VERIFICATION_ENFORCEMENT, 'enforced');
+      assert.equal(summary.DOCUMENT_ERASURE_ENABLED, 'paused');
+
+      const serialized = logs.join('\n');
+      assert.doesNotMatch(serialized, /qa\.one@example\.edu|qa\.two@example\.edu|admin\.secret@example\.edu|super-secret-jwt-value|secretpass/);
+
+      delete process.env.CLOUDINARY_FOLDER_PREFIX;
+      delete process.env.EMAIL_ALLOWED_RECIPIENTS;
+      delete process.env.ADMIN_CONTACT_EMAIL;
+      process.env.ACADEMIC_VERIFICATION_ENFORCEMENT = 'advisory';
+      process.env.DOCUMENT_ERASURE_ENABLED = 'true';
+
+      const fallbackSummary = logEnvPresence();
+      assert.equal(fallbackSummary.CLOUDINARY_FOLDER_PREFIX, 'scholrmind');
+      assert.equal(fallbackSummary.EMAIL_ALLOWED_RECIPIENTS, 'UNSET');
+      assert.equal(fallbackSummary.ADMIN_CONTACT_EMAIL, 'DEFAULT');
+      assert.equal(fallbackSummary.ACADEMIC_VERIFICATION_ENFORCEMENT, 'advisory');
+      assert.equal(fallbackSummary.DOCUMENT_ERASURE_ENABLED, 'true');
+    } finally {
+      console.log = origLog;
+      for (const [k, v] of Object.entries(snapshot)) {
+        if (v !== undefined) process.env[k] = v;
+        else delete process.env[k];
+      }
+    }
+  });
+
+  it('Staging QA seed script refuses non-scholrboard_staging URIs and missing secrets before connecting', () => {
+    const scriptPath = path.resolve(repoRoot, 'server/scripts/seedStagingQa.js');
+    assert.throws(
+      () => execFileSync(process.execPath, [scriptPath], {
+        env: {
+          ...process.env,
+          NODE_ENV: 'production',
+          MONGODB_URI: 'mongodb://127.0.0.1:27017/scholrboard_test',
+          QA_ADMIN_EMAIL: 'qa-admin@example.org',
+          QA_SEED_PASSWORD: 'StrongStagingPassword123',
+        },
+        stdio: 'pipe',
+      }),
+      /not "scholrboard_staging"/
+    );
   });
 });
