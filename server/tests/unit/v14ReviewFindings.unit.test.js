@@ -21,6 +21,7 @@ import { getScholarshipApplications } from '../../controllers/scholarshipControl
 import { academicEligibility } from '../../services/academicPolicy.js';
 import { evaluatePlacementEligibility, evaluateScholarshipEligibility } from '../../services/eligibilityService.js';
 import { validateGeminiModels, logEnvPresence, validateStagingEmailAllowlist } from '../../config/env.js';
+import { validateStagingTargets } from '../../../testing/scripts/verify-staging-acceptance.mjs';
 import { DEFAULT_GEMINI_FALLBACK_MODELS } from '../../config/geminiModels.js';
 import { processDeletion, processDueDeletions } from '../../services/documentDeletion.js';
 import { setGeminiClientFactoryForTest, extractCertificate, sendChatMessage } from '../../controllers/aiController.js';
@@ -957,6 +958,24 @@ describe('V14 Code-Review Findings A–H Verification', () => {
         stdio: 'pipe',
       }),
       /not "scholrboard_staging"/
+    );
+  });
+
+  it('Staging acceptance runner strictly refuses production hosts and non-HTTPS URLs', () => {
+    assert.throws(
+      () => validateStagingTargets('https://scholrboard.onrender.com/api', 'https://scholr-board-staging.vercel.app'),
+      /Refusing non-HTTPS or production host/
+    );
+    assert.throws(
+      () => validateStagingTargets('https://scholrboard-staging.onrender.com/api', 'https://scholr-board-luru.vercel.app'),
+      /Refusing non-HTTPS or production host/
+    );
+    assert.throws(
+      () => validateStagingTargets('http://localhost:5000/api', 'https://scholr-board-staging.vercel.app'),
+      /Refusing non-HTTPS or production host/
+    );
+    assert.doesNotThrow(
+      () => validateStagingTargets('https://scholrboard-staging.onrender.com/api', 'https://scholr-board-staging.vercel.app')
     );
   });
 });
