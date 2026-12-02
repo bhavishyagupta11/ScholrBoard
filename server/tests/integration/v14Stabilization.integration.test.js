@@ -26,8 +26,10 @@ import { sendChatMessage, extractCertificate, setGeminiClientFactoryForTest } fr
 import { recalculateAndSavePlacementScore } from '../../services/placementReadinessService.js';
 import applicationRoutes from '../../routes/applications.js';
 import opportunityRoutes from '../../routes/opportunities.js';
+import profileRoutes from '../../routes/profile.js';
 import scholarshipRoutes from '../../routes/scholarships.js';
 import { documentBufferCache } from '../../utils/documentBufferCache.js';
+import { prepareUnverifiedAcademicState, isProfileFieldVerified } from '../../../testing/scripts/verify-staging-acceptance.mjs';
 
 const makeRes = () => {
   const out = { statusCode: 200, body: null };
@@ -649,6 +651,207 @@ describe('V14 Stabilization Integration Suite (Replica Set Transactions)', () =>
         await ScholarshipApplication.deleteMany({ scholarshipId: { $in: schIds } });
         await Scholarship.deleteMany({ _id: { $in: schIds } });
       }
+      if (prevJwt !== undefined) process.env.JWT_SECRET = prevJwt;
+      else delete process.env.JWT_SECRET;
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it('Staging acceptance academic lifecycle: unverified rejection (0 apps), open drive preserved, advisor verify permits apply, attested edit invalidates cleanly, and repeat runner prep resets verified state', async () => {
+    const prevJwt = process.env.JWT_SECRET;
+    process.env.JWT_SECRET = randomBytes(48).toString('hex');
+    const studentToken = jwt.sign({ _id: String(otherStudent._id), role: 'student' }, process.env.JWT_SECRET);
+    const advisorToken = jwt.sign({ _id: String(faculty._id), role: 'faculty' }, process.env.JWT_SECRET);
+    const adminToken = jwt.sign({ _id: String(admin._id), role: 'admin' }, process.env.JWT_SECRET);
+
+    const app = express();
+    app.use(express.json());
+    app.use('/api/profile', profileRoutes);
+    app.use('/api/opportunities', opportunityRoutes);
+    app.use('/api/applications', applicationRoutes);
+    const server = await new Promise((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
+    const callApi = async (pathname, { method = 'GET', token, body } = {}) => {
+      const res = await fetch(`${baseUrl}/api${pathname}`, {
+        method,
+        headers: {
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          ...(body ? { 'Content-Type': 'application/json' } : {}),
+        },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      const json = await res.json();
+      return { method, pathname, status: res.status, ok: res.ok, requestId: null, json };
+    };
+
+    const acadPayload = { gpa: 8.8, gpaScale: 10, graduationYear: 2027, attendanceOverall: 92 };
+    let opRestricted = null;
+    let opOpen = null;
+    let opPostEdit = null;
+    let asset = null;
+    try {
+      delete process.env.ACADEMIC_VERIFICATION_ENFORCEMENT;
+      const resumeUrl = `https://res.cloudinary.com/demo/raw/authenticated/v1/scholrmind-staging/resumes/${otherStudent._id}/qa-verify.pdf`;
+      asset = await Asset.create({
+        owner: otherStudent._id,
+        url: resumeUrl,
+        providerId: 'fedcba9876543210fedcba9876543210',
+        publicId: `scholrmind-staging/resumes/${otherStudent._id}/qa-verify.pdf`,
+        cloud: process.env.CLOUDINARY_CLOUD_NAME || 'synthetic',
+      });
+
+      // Seed prior-run verified state matching exact staging precondition (no `.status` field in academicVerification)
+      const verifiedAt = new Date();
+      await Profile.findOneAndUpdate(
+        { userId: otherStudent._id },
+        {
+          $set: {
+            ...acadPayload,
+            academicVerification: Object.fromEntries(
+              Object.entries(acadPayload).map(([k, v]) => [k, { value: v, verifiedBy: faculty._id, verifiedAt }])
+            ),
+          },
+        },
+        { upsert: true }
+      );
+
+      // 1. Runner precondition helper resets prior verified values without direct DB writes
+      const prep1 = await prepareUnverifiedAcademicState({
+        requestFn: callApi,
+        studentId: otherStudent._id,
+        adminToken,
+        studentToken,
+        targetValues: acadPayload,
+      });
+      for (const f of ['gpa', 'graduationYear', 'attendanceOverall']) {
+        assert.equal(isProfileFieldVerified(prep1, f), false);
+      }
+
+      const deadline = new Date(Date.now() + 7 * 86400000);
+      [opRestricted, opOpen, opPostEdit] = await Opportunity.create([
+        {
+          driveCode: 'V14-STG-RESTRICTED',
+          title: 'Strict Verified Drive',
+          company: 'GateCorp Restricted',
+          type: 'Full-time',
+          description: 'Requires verified academics',
+          deadline,
+          status: 'Published',
+          postedBy: admin._id,
+          eligibility: { minCGPA: 7.5, eligibleDepartments: ['CSE'], minSemester: 5, passingYear: 2027, maxActiveBacklogs: 2 },
+        },
+        {
+          driveCode: 'V14-STG-OPEN',
+          title: 'Open Unrestricted Drive',
+          company: 'OpenCorp Unrestricted',
+          type: 'Internship',
+          description: 'No verification-restricted criteria',
+          deadline,
+          status: 'Published',
+          postedBy: admin._id,
+          eligibility: { minCGPA: null, eligibleDepartments: ['CSE'], minSemester: 5, passingYear: null, minAttendance: null, maxActiveBacklogs: 2 },
+        },
+        {
+          driveCode: 'V14-STG-POST-EDIT',
+          title: 'Post-Edit Invalidation Drive',
+          company: 'GateCorp Edit',
+          type: 'Full-time',
+          description: 'Rejects student once attested GPA is edited',
+          deadline,
+          status: 'Published',
+          postedBy: admin._id,
+          eligibility: { minCGPA: 7.5, eligibleDepartments: ['CSE'], minSemester: 5, passingYear: 2027, maxActiveBacklogs: 2 },
+        },
+      ]);
+
+      // 2. Unverified student is rejected on restricted drive (0 apps created) while open drive succeeds (201)
+      const matchUnver = await callApi('/opportunities/matching', { token: studentToken });
+      assert.equal(matchUnver.json.opportunities.find((o) => String(o._id) === String(opRestricted._id)).isEligible, false);
+      assert.equal(matchUnver.json.opportunities.find((o) => String(o._id) === String(opOpen._id)).isEligible, true);
+
+      const rejApply = await callApi(`/applications/opportunity/${opRestricted._id}/apply`, {
+        method: 'POST',
+        token: studentToken,
+        body: { resumeUrl },
+      });
+      assert.equal(rejApply.status, 400);
+      assert.equal(rejApply.json.code, 'VERIFICATION_REQUIRED');
+      assert.equal(await Application.countDocuments({ opportunityId: opRestricted._id, studentId: otherStudent._id }), 0);
+
+      const openApply = await callApi(`/applications/opportunity/${opOpen._id}/apply`, {
+        method: 'POST',
+        token: studentToken,
+        body: { resumeUrl },
+      });
+      assert.equal(openApply.status, 201);
+      assert.equal(openApply.json.application.eligibilitySnapshot.policyVersion, 2);
+
+      // 3. Assigned advisor verification permits the exact same restricted drive
+      const verifyRes = await callApi(`/profile/${otherStudent._id}/academic-verification`, {
+        method: 'PUT',
+        token: advisorToken,
+        body: { values: acadPayload },
+      });
+      assert.equal(verifyRes.status, 200);
+      const verifiedMe = await callApi('/profile/me', { token: studentToken });
+      for (const f of ['gpa', 'gpaScale', 'graduationYear', 'attendanceOverall']) {
+        assert.equal(isProfileFieldVerified(verifiedMe.json.profile, f), true);
+      }
+
+      const accApply = await callApi(`/applications/opportunity/${opRestricted._id}/apply`, {
+        method: 'POST',
+        token: studentToken,
+        body: { resumeUrl },
+      });
+      assert.equal(accApply.status, 201);
+      assert.equal(accApply.json.application.eligibilitySnapshot.policyVersion, 2);
+
+      // 4. Editing an attested value invalidates ONLY that field and blocks subsequent restricted apply
+      const editGpaRes = await callApi('/profile/me', {
+        method: 'PUT',
+        token: studentToken,
+        body: { gpa: 8.7 },
+      });
+      assert.equal(editGpaRes.status, 200);
+      assert.equal(isProfileFieldVerified(editGpaRes.json.profile, 'gpa'), false);
+      assert.equal(isProfileFieldVerified(editGpaRes.json.profile, 'graduationYear'), true);
+
+      const postEditApply = await callApi(`/applications/opportunity/${opPostEdit._id}/apply`, {
+        method: 'POST',
+        token: studentToken,
+        body: { resumeUrl },
+      });
+      assert.equal(postEditApply.status, 400);
+      assert.equal(postEditApply.json.code, 'VERIFICATION_REQUIRED');
+      assert.equal(await Application.countDocuments({ opportunityId: opPostEdit._id, studentId: otherStudent._id }), 0);
+
+      // 5. Re-verify then invoke prepareUnverifiedAcademicState a second time to verify repeatability across back-to-back runs
+      assert.equal((await callApi('/profile/me', { method: 'PUT', token: studentToken, body: acadPayload })).status, 200);
+      assert.equal((await callApi(`/profile/${otherStudent._id}/academic-verification`, {
+        method: 'PUT',
+        token: advisorToken,
+        body: { values: acadPayload },
+      })).status, 200);
+      const prep2 = await prepareUnverifiedAcademicState({
+        requestFn: callApi,
+        studentId: otherStudent._id,
+        adminToken,
+        studentToken,
+        targetValues: acadPayload,
+      });
+      for (const f of ['gpa', 'graduationYear', 'attendanceOverall']) {
+        assert.equal(isProfileFieldVerified(prep2, f), false);
+      }
+    } finally {
+      const oppIds = [opRestricted?._id, opOpen?._id, opPostEdit?._id].filter(Boolean);
+      if (oppIds.length) {
+        await Application.deleteMany({ opportunityId: { $in: oppIds } });
+        await Opportunity.deleteMany({ _id: { $in: oppIds } });
+      }
+      if (asset?._id) await Asset.deleteOne({ _id: asset._id });
+      await Profile.deleteOne({ userId: otherStudent._id });
       if (prevJwt !== undefined) process.env.JWT_SECRET = prevJwt;
       else delete process.env.JWT_SECRET;
       await new Promise((resolve) => server.close(resolve));

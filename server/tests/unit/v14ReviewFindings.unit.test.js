@@ -34,6 +34,7 @@ import {
   assertApiStatus,
   sanitizeApiBody,
   formatApiFailure,
+  isProfileFieldVerified,
 } from '../../../testing/scripts/verify-staging-acceptance.mjs';
 import { resolveSyncErrorStatus } from '../../controllers/developerSyncController.js';
 import { fetchGithubMetrics } from '../../services/providers/githubProvider.js';
@@ -1056,6 +1057,12 @@ describe('V14 Code-Review Findings A–H Verification', () => {
       () => assertScholarshipMatchEligible(unverifiedShape),
       /VERIFICATION_REQUIRED/
     );
+
+    // Attestation check matches backend { value, verifiedBy, verifiedAt } shape and rejects missing/stale/status-only records
+    assert.equal(isProfileFieldVerified(verifiedProfile, 'gpa'), true);
+    assert.equal(isProfileFieldVerified({ gpa: 8.8, academicVerification: { gpa: { status: 'verified' } } }, 'gpa'), false);
+    assert.equal(isProfileFieldVerified({ gpa: 8.7, academicVerification: { gpa: { value: 8.8, verifiedBy, verifiedAt } } }, 'gpa'), false);
+    assert.equal(isProfileFieldVerified({ gpa: 8.8 }, 'gpa'), false);
   });
 
   it('Admin ticket reply returns HTTP 201 even if notification write fails and runner asserts 201 with sanitized diagnostics', async () => {

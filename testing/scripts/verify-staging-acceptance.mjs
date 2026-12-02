@@ -129,6 +129,66 @@ function assert(cond, message) {
   if (!cond) throw new Error(message);
 }
 
+export function isProfileFieldVerified(profile, field) {
+  if (!profile || profile[field] == null) return false;
+  const record = profile.academicVerification?.[field];
+  return record?.value === profile[field] && Boolean(record?.verifiedBy && record?.verifiedAt);
+}
+
+export async function prepareUnverifiedAcademicState({
+  requestFn,
+  studentId,
+  adminToken,
+  studentToken,
+  targetValues = { gpa: 8.8, gpaScale: 10, graduationYear: 2027, attendanceOverall: 92 },
+}) {
+  const preRes = assertApiStatus(await requestFn('/profile/me', { token: studentToken }), 200, 'Pre-check student profile fetch failed');
+  const preProfile = preRes.json?.profile || {};
+  if (preProfile.gpaScale != null && preProfile.gpaScale !== targetValues.gpaScale) {
+    assertApiStatus(await requestFn(`/profile/${studentId}/gpa-scale`, {
+      method: 'PUT',
+      token: adminToken,
+      body: { gpaScale: targetValues.gpaScale, reason: `Reset staging QA scale to ${targetValues.gpaScale}.0 before run` },
+    }), 200, `Pre-run admin gpaScale=${targetValues.gpaScale} reset failed`);
+  }
+
+  const currentRes = assertApiStatus(await requestFn('/profile/me', { token: studentToken }), 200, 'Post-scale student profile fetch failed');
+  const current = currentRes.json?.profile || {};
+  const fieldsToReset = ['gpa', 'graduationYear', 'attendanceOverall'];
+  const needsIntermediateChange = fieldsToReset.some(
+    (field) => isProfileFieldVerified(current, field) || (current[field] ?? null) === targetValues[field]
+  );
+
+  if (needsIntermediateChange) {
+    const interim = {
+      gpa: (current.gpa ?? null) === 8.7 ? 8.6 : 8.7,
+      graduationYear: (current.graduationYear ?? null) === 2028 ? 2029 : 2028,
+      attendanceOverall: (current.attendanceOverall ?? null) === 91 ? 90 : 91,
+    };
+    const interimRes = assertApiStatus(await requestFn('/profile/me', {
+      method: 'PUT',
+      token: studentToken,
+      body: interim,
+    }), 200, 'Pre-run academic verification invalidation update failed');
+    const interimProfile = interimRes.json?.profile;
+    for (const field of fieldsToReset) {
+      assert(!isProfileFieldVerified(interimProfile, field), `Pre-run interim edit failed to clear ${field} verification`);
+    }
+  }
+
+  const targetRes = assertApiStatus(await requestFn('/profile/me', {
+    method: 'PUT',
+    token: studentToken,
+    body: targetValues,
+  }), 200, 'Profile academic update failed');
+  const freshRes = assertApiStatus(await requestFn('/profile/me', { token: studentToken }), 200, 'Post-update profile verification check failed');
+  const freshProfile = freshRes.json?.profile || targetRes.json?.profile;
+  for (const field of fieldsToReset) {
+    assert(!isProfileFieldVerified(freshProfile, field), `Unverified precondition failed: profile.${field} remained verified before negative test`);
+  }
+  return freshProfile;
+}
+
 async function buildSamplePdfBytes() {
   const text = 'ScholrBoard Staging QA Synthetic Resume - CSE BTech 2027 Full Stack Node React MongoDB';
   const streamContent = `BT /F1 12 Tf 72 720 Td (${text}) Tj ET`;
@@ -314,23 +374,16 @@ export async function runAcceptance() {
     resumeUrl = upRes.json.fileUrl;
   }
 
-  const preProfileRes = assertApiStatus(await apiCall(apiBase, '/profile/me', { token: student.token }), 200, 'Pre-check student profile fetch failed');
-  const preProfile = preProfileRes.json?.profile || {};
-  if (preProfile.gpaScale && preProfile.gpaScale !== 10) {
-    assertApiStatus(await apiCall(apiBase, `/profile/${student.user._id}/gpa-scale`, {
-      method: 'PUT',
-      token: admin.token,
-      body: { gpaScale: 10, reason: 'Reset staging QA scale to 10.0 before run' },
-    }), 200, 'Pre-run admin gpaScale=10 reset failed');
-  }
-  if (preProfile.gpa === 8.8 && (preProfile.gpaScale ?? 10) === 10 && preProfile.academicVerification?.gpa?.status === 'verified') {
-    assertApiStatus(await apiCall(apiBase, '/profile/me', { method: 'PUT', token: student.token, body: { gpa: 8.7 } }), 200, 'Pre-run academic verification nudge failed');
-  }
-
   const acadPayload = { gpa: 8.8, gpaScale: 10, graduationYear: 2027, attendanceOverall: 92 };
-  assertApiStatus(await apiCall(apiBase, '/profile/me', { method: 'PUT', token: student.token, body: acadPayload }), 200, 'Profile academic update failed');
+  await prepareUnverifiedAcademicState({
+    requestFn: (pathname, opts) => apiCall(apiBase, pathname, opts),
+    studentId: student.user._id,
+    adminToken: admin.token,
+    studentToken: student.token,
+    targetValues: acadPayload,
+  });
 
-  // 4. Admin creates + publishes Placement Drive and Scholarships (GPA-gated + Non-GPA)
+  // 4. Admin creates + publishes restricted Placement Drive, unrestricted Placement Drive, and Scholarships (GPA-gated + Non-GPA)
   const deadline = new Date(Date.now() + 7 * 86400000).toISOString();
   const oppRes = assertApiStatus(await apiCall(apiBase, '/opportunities', {
     method: 'POST',
@@ -348,6 +401,23 @@ export async function runAcceptance() {
   assert(Boolean(oppRes.json?.opportunity?._id), formatApiFailure(oppRes, 'Create placement missing opportunity._id'));
   const oppId = oppRes.json.opportunity._id;
   assertApiStatus(await apiCall(apiBase, `/opportunities/${oppId}/publish`, { method: 'PUT', token: admin.token }), 200, 'Publish placement failed');
+
+  const oppOpenRes = assertApiStatus(await apiCall(apiBase, '/opportunities', {
+    method: 'POST',
+    token: admin.token,
+    body: {
+      driveCode: `QA-OPEN-DRV-${ts}`,
+      title: 'QA Open Role',
+      company: `QA Open Corp ${ts}`,
+      type: 'Internship',
+      description: 'Staging QA drive without academic verification restrictions.',
+      deadline,
+      eligibility: { minCGPA: null, eligibleDepartments: ['CSE'], minSemester: 5, passingYear: null, minAttendance: null, maxActiveBacklogs: 2 },
+    },
+  }), 201, 'Create unrestricted placement failed');
+  assert(Boolean(oppOpenRes.json?.opportunity?._id), formatApiFailure(oppOpenRes, 'Create unrestricted placement missing opportunity._id'));
+  const oppOpenId = oppOpenRes.json.opportunity._id;
+  assertApiStatus(await apiCall(apiBase, `/opportunities/${oppOpenId}/publish`, { method: 'PUT', token: admin.token }), 200, 'Publish unrestricted placement failed');
 
   const schGpaRes = assertApiStatus(await apiCall(apiBase, '/scholarships', {
     method: 'POST',
@@ -386,9 +456,20 @@ export async function runAcceptance() {
   const schOpenId = schOpenRes.json.scholarship._id;
   assertApiStatus(await apiCall(apiBase, `/scholarships/${schOpenId}/publish`, { method: 'PUT', token: admin.token }), 200, 'Publish open scholarship failed');
 
-  // Unverified student must be blocked from GPA/academic-gated placement & scholarship, yet allowed on non-GPA scholarship
+  // Unverified student must be blocked from restricted placement & scholarship (with 0 created apps), yet allowed on unrestricted drives & scholarships
+  const matchUnverRes = assertApiStatus(await apiCall(apiBase, '/opportunities/matching', { token: student.token }), 200, 'Fetch unverified matching opportunities failed');
+  const matchRestrictedUnver = matchUnverRes.json?.opportunities?.find((o) => String(o._id) === String(oppId));
+  const matchOpenUnver = matchUnverRes.json?.opportunities?.find((o) => String(o._id) === String(oppOpenId));
+  assert(matchRestrictedUnver?.isEligible === false, 'Expected unverified student ineligible for restricted drive in matching');
+  assertMatchingItemEligible(matchOpenUnver, 'Unverified student vs unrestricted placement drive');
+
   const unverifiedApplyOpp = assertApiStatus(await apiCall(apiBase, `/applications/opportunity/${oppId}/apply`, { method: 'POST', token: student.token, body: { resumeUrl } }), 400, 'Expected unverified placement apply rejection');
   assert(unverifiedApplyOpp.json?.code === 'VERIFICATION_REQUIRED', formatApiFailure(unverifiedApplyOpp, 'Expected VERIFICATION_REQUIRED on unverified placement apply'));
+  const myAppsBeforeVerify = assertApiStatus(await apiCall(apiBase, '/applications/my', { token: student.token }), 200, 'Verify no application created failed');
+  assert(!myAppsBeforeVerify.json?.applications?.some((a) => String(a.opportunityId?._id || a.opportunityId) === String(oppId)), 'Rejected unverified placement attempt must not create an application');
+
+  const unverifiedOpenOppApply = assertApiStatus(await apiCall(apiBase, `/applications/opportunity/${oppOpenId}/apply`, { method: 'POST', token: student.token, body: { resumeUrl } }), 201, 'Unrestricted placement drive should allow unverified student');
+  assert(unverifiedOpenOppApply.json?.application?.eligibilitySnapshot?.policyVersion === 2, 'Unrestricted placement drive application should keep policyVersion 2');
 
   const unverifiedApplySch = assertApiStatus(await apiCall(apiBase, `/scholarships/${schGpaId}/apply`, { method: 'POST', token: student.token, body: { annualIncome: 100000 } }), 400, 'Expected unverified GPA scholarship apply rejection');
   assert(unverifiedApplySch.json?.code === 'VERIFICATION_REQUIRED', formatApiFailure(unverifiedApplySch, 'Expected VERIFICATION_REQUIRED on unverified GPA scholarship apply'));
@@ -411,16 +492,23 @@ export async function runAcceptance() {
     token: advisor.token,
     body: { values: acadPayload },
   }), 200, 'Assigned advisor academic verification failed');
+  const afterVerifyRes = assertApiStatus(await apiCall(apiBase, '/profile/me', { token: student.token }), 200, 'Fetch verified profile failed');
+  for (const field of ['gpa', 'gpaScale', 'graduationYear', 'attendanceOverall']) {
+    assert(isProfileFieldVerified(afterVerifyRes.json?.profile, field), `Expected profile.${field} verified after advisor attestation`);
+  }
 
   // Verified student now succeeds on placement and GPA scholarship
   const matchOpp10 = assertApiStatus(await apiCall(apiBase, '/opportunities/matching', { token: student.token }), 200, 'Fetch matching opportunities failed');
   const matchedOpp10 = matchOpp10.json?.opportunities?.find((o) => String(o._id) === String(oppId));
   assertMatchingItemEligible(matchedOpp10, '8.8/10.0 verified student vs 7.5/10.0 placement threshold');
-  assertApiStatus(await apiCall(apiBase, `/applications/opportunity/${oppId}/apply`, { method: 'POST', token: student.token, body: { resumeUrl } }), 201, 'Verified placement apply failed');
+  const verifiedOppApply = assertApiStatus(await apiCall(apiBase, `/applications/opportunity/${oppId}/apply`, { method: 'POST', token: student.token, body: { resumeUrl } }), 201, 'Verified placement apply failed');
+  assert(verifiedOppApply.json?.application?.eligibilitySnapshot?.policyVersion === 2, 'Verified strict placement application must record policyVersion 2');
   assertApiStatus(await apiCall(apiBase, `/scholarships/${schGpaId}/apply`, { method: 'POST', token: student.token, body: { annualIncome: 100000 } }), 201, 'Verified GPA scholarship apply failed');
 
   // Admin GPA scale switch (10 -> 4) & threshold equivalence check, plus dedicated 4.0-scale scholarship application
-  assertApiStatus(await apiCall(apiBase, '/profile/me', { method: 'PUT', token: student.token, body: { gpa: 3.6 } }), 200, 'Lower GPA pre-scale check failed');
+  const lowerRes = assertApiStatus(await apiCall(apiBase, '/profile/me', { method: 'PUT', token: student.token, body: { gpa: 3.6 } }), 200, 'Lower GPA pre-scale check failed');
+  assert(!isProfileFieldVerified(lowerRes.json?.profile, 'gpa'), 'Editing attested GPA must invalidate academicVerification.gpa');
+  assert(isProfileFieldVerified(lowerRes.json?.profile, 'graduationYear'), 'Editing GPA alone must preserve unrelated verified graduationYear');
   assertApiStatus(await apiCall(apiBase, `/profile/${student.user._id}/gpa-scale`, { method: 'PUT', token: admin.token, body: { gpaScale: 4, reason: 'Staging QA 4.0 scale check' } }), 200, 'Admin gpaScale=4 update failed');
   const unverifiedMatch4 = assertApiStatus(await apiCall(apiBase, '/scholarships/matching', { token: student.token }), 200, 'Fetch 4.0-unverified matching scholarships failed');
   const unverifiedEntry4 = unverifiedMatch4.json?.scholarships?.find((s) => String(s._id) === String(schGpaId));
@@ -454,7 +542,7 @@ export async function runAcceptance() {
   const snap4 = applyScale4.json?.application?.eligibilitySnapshot;
   assert(snap4?.gpaScale === 4 && snap4?.cgpa === 3.6, `Expected 4.0-scale snapshot (3.6/4), got ${JSON.stringify(snap4)}`);
 
-  for (const closePath of [`/opportunities/${oppId}/close`, `/scholarships/${schGpaId}/close`, `/scholarships/${schOpenId}/close`, `/scholarships/${schScale4Id}/close`]) {
+  for (const closePath of [`/opportunities/${oppId}/close`, `/opportunities/${oppOpenId}/close`, `/scholarships/${schGpaId}/close`, `/scholarships/${schOpenId}/close`, `/scholarships/${schScale4Id}/close`]) {
     assertApiStatus(await apiCall(apiBase, closePath, { method: 'PUT', token: admin.token }), 200, `Close temporary QA item failed: ${closePath}`);
   }
 
