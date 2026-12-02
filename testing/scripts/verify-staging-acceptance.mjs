@@ -64,9 +64,53 @@ async function apiCall(apiBase, pathname, { method = 'GET', token, body } = {}) 
   try {
     json = JSON.parse(text);
   } catch {
-    json = { raw: text.slice(0, 200) };
+    json = { rawLength: text.length };
   }
-  return { status: res.status, ok: res.ok, json };
+  const requestId = res.headers.get('rndr-id') || res.headers.get('x-request-id') || res.headers.get('cf-ray') || null;
+  return { method, pathname, status: res.status, ok: res.ok, requestId, json };
+}
+
+export function sanitizeApiBody(json) {
+  if (!json || typeof json !== 'object') return { success: null, code: null, message: null };
+  const msg = typeof json.message === 'string'
+    ? json.message.slice(0, 160)
+    : (json.rawLength != null ? `[non-JSON body: ${json.rawLength} bytes]` : null);
+  return {
+    success: typeof json.success === 'boolean' ? json.success : null,
+    code: typeof json.code === 'string' ? json.code : null,
+    message: msg,
+  };
+}
+
+export function formatApiFailure(res, context) {
+  const safe = sanitizeApiBody(res?.json);
+  const endpoint = `${res?.method || 'HTTP'} ${res?.pathname || '(unknown)'}`;
+  return (
+    `${context} (${endpoint}, got HTTP ${res?.status ?? 'unknown'}, `
+    + `requestId=${res?.requestId || 'none'}, code=${safe.code || 'none'}, `
+    + `message=${JSON.stringify(safe.message)})`
+  );
+}
+
+export function assertApiStatus(res, expectedStatus, context) {
+  const expectedList = Array.isArray(expectedStatus) ? expectedStatus : [expectedStatus];
+  if (!res || !expectedList.includes(res.status)) {
+    throw new Error(formatApiFailure(res, `${context} [expected HTTP ${expectedList.join('/')}]`));
+  }
+  return res;
+}
+
+export function assertTicketReplyResponse(res) {
+  assertApiStatus(res, 201, 'Admin ticket reply failed');
+  if (res.json?.success !== true || !res.json?.ticketMessage?._id) {
+    throw new Error(formatApiFailure(res, 'Admin ticket reply response missing ticketMessage._id'));
+  }
+  return res;
+}
+
+function logStepPass(stepLabel, summary = '') {
+  const suffix = summary ? ` — ${summary}` : '';
+  console.log(`[PASS ${stepLabel}]${suffix}`);
 }
 
 async function loginRole(apiBase, email, password, portalRole) {
@@ -74,8 +118,9 @@ async function loginRole(apiBase, email, password, portalRole) {
     method: 'POST',
     body: { email, password, portalRole },
   });
-  if (!res.ok || !res.json?.token) {
-    throw new Error(`Sign-in failed for role ${portalRole} (HTTP ${res.status})`);
+  assertApiStatus(res, 200, `Sign-in failed for role ${portalRole}`);
+  if (!res.json?.token) {
+    throw new Error(formatApiFailure(res, `Sign-in response missing token for role ${portalRole}`));
   }
   return { token: res.json.token, user: res.json.user };
 }
@@ -245,50 +290,49 @@ export async function runAcceptance() {
   const coordinator = await loginRole(apiBase, coordinatorEmail, coordinatorPass, 'faculty');
   const student = await loginRole(apiBase, studentEmail, studentPass, 'student');
   report.checks.multiRoleLogins = 'PASS';
+  logStepPass('1/8', 'Multi-role logins (admin, advisor, coordinator, student)');
 
   // 2. Tracks & personalization
   const tracksRes = await apiCall(apiBase, '/tracks', { token: student.token });
-  assert(tracksRes.status === 200 && Array.isArray(tracksRes.json?.tracks) && tracksRes.json.tracks.length >= 2, 'Expected >= 2 seeded engineering tracks');
+  assertApiStatus(tracksRes, 200, 'List seeded tracks failed');
+  assert(Array.isArray(tracksRes.json?.tracks) && tracksRes.json.tracks.length >= 2, 'Expected >= 2 seeded engineering tracks');
   const sweTrack = tracksRes.json.tracks.find((t) => t.slug === 'software_engineering') || tracksRes.json.tracks[0];
   const setTrackRes = await apiCall(apiBase, '/tracks/set', { method: 'PATCH', token: student.token, body: { trackId: sweTrack._id } });
-  assert(setTrackRes.status === 200, 'Student track selection failed');
+  assertApiStatus(setTrackRes, 200, 'Student track selection failed');
   report.checks.tracks = { count: tracksRes.json.tracks.length, selected: sweTrack.slug };
+  logStepPass('2/8', `Tracks verified (${tracksRes.json.tracks.length} tracks, selected ${sweTrack.slug})`);
 
   // 3. Ensure student has an active staging resume URL + unverified academic profile values
-  let profileRes = await apiCall(apiBase, '/profile/me', { token: student.token });
+  let profileRes = assertApiStatus(await apiCall(apiBase, '/profile/me', { token: student.token }), 200, 'Fetch student profile failed');
   let resumeUrl = profileRes.json?.profile?.resumeUrl;
   if (!resumeUrl) {
     const pdfBytes = await buildSamplePdfBytes();
     const form = new FormData();
     form.append('resume', new Blob([pdfBytes], { type: 'application/pdf' }), `qa-staging-resume-${ts}.pdf`);
-    const upRes = await apiCall(apiBase, '/upload/resume', { method: 'POST', token: student.token, body: form });
-    assert(upRes.status === 201 && upRes.json?.fileUrl, `Resume upload failed (${upRes.status})`);
+    const upRes = assertApiStatus(await apiCall(apiBase, '/upload/resume', { method: 'POST', token: student.token, body: form }), 201, 'Resume upload failed');
+    assert(Boolean(upRes.json?.fileUrl), formatApiFailure(upRes, 'Resume upload response missing fileUrl'));
     resumeUrl = upRes.json.fileUrl;
   }
 
-  const preProfileRes = await apiCall(apiBase, '/profile/me', { token: student.token });
-  assert(preProfileRes.status === 200, `Pre-check student profile fetch failed (${preProfileRes.status})`);
+  const preProfileRes = assertApiStatus(await apiCall(apiBase, '/profile/me', { token: student.token }), 200, 'Pre-check student profile fetch failed');
   const preProfile = preProfileRes.json?.profile || {};
   if (preProfile.gpaScale && preProfile.gpaScale !== 10) {
-    const resetScaleRes = await apiCall(apiBase, `/profile/${student.user._id}/gpa-scale`, {
+    assertApiStatus(await apiCall(apiBase, `/profile/${student.user._id}/gpa-scale`, {
       method: 'PUT',
       token: admin.token,
       body: { gpaScale: 10, reason: 'Reset staging QA scale to 10.0 before run' },
-    });
-    assert(resetScaleRes.status === 200, `Pre-run admin gpaScale=10 reset failed (${resetScaleRes.status})`);
+    }), 200, 'Pre-run admin gpaScale=10 reset failed');
   }
   if (preProfile.gpa === 8.8 && (preProfile.gpaScale ?? 10) === 10 && preProfile.academicVerification?.gpa?.status === 'verified') {
-    const nudgeRes = await apiCall(apiBase, '/profile/me', { method: 'PUT', token: student.token, body: { gpa: 8.7 } });
-    assert(nudgeRes.status === 200, `Pre-run academic verification nudge failed (${nudgeRes.status})`);
+    assertApiStatus(await apiCall(apiBase, '/profile/me', { method: 'PUT', token: student.token, body: { gpa: 8.7 } }), 200, 'Pre-run academic verification nudge failed');
   }
 
   const acadPayload = { gpa: 8.8, gpaScale: 10, graduationYear: 2027, attendanceOverall: 92 };
-  const updRes = await apiCall(apiBase, '/profile/me', { method: 'PUT', token: student.token, body: acadPayload });
-  assert(updRes.status === 200, `Profile academic update failed (${updRes.status})`);
+  assertApiStatus(await apiCall(apiBase, '/profile/me', { method: 'PUT', token: student.token, body: acadPayload }), 200, 'Profile academic update failed');
 
   // 4. Admin creates + publishes Placement Drive and Scholarships (GPA-gated + Non-GPA)
   const deadline = new Date(Date.now() + 7 * 86400000).toISOString();
-  const oppRes = await apiCall(apiBase, '/opportunities', {
+  const oppRes = assertApiStatus(await apiCall(apiBase, '/opportunities', {
     method: 'POST',
     token: admin.token,
     body: {
@@ -300,13 +344,12 @@ export async function runAcceptance() {
       deadline,
       eligibility: { minCGPA: 7.5, eligibleDepartments: ['CSE'], minSemester: 5, passingYear: 2027, maxActiveBacklogs: 2 },
     },
-  });
-  assert(oppRes.status === 201 && oppRes.json?.opportunity?._id, `Create placement failed (${oppRes.status})`);
+  }), 201, 'Create placement failed');
+  assert(Boolean(oppRes.json?.opportunity?._id), formatApiFailure(oppRes, 'Create placement missing opportunity._id'));
   const oppId = oppRes.json.opportunity._id;
-  const pubOpp = await apiCall(apiBase, `/opportunities/${oppId}/publish`, { method: 'PUT', token: admin.token });
-  assert(pubOpp.status === 200, `Publish placement failed (${pubOpp.status})`);
+  assertApiStatus(await apiCall(apiBase, `/opportunities/${oppId}/publish`, { method: 'PUT', token: admin.token }), 200, 'Publish placement failed');
 
-  const schGpaRes = await apiCall(apiBase, '/scholarships', {
+  const schGpaRes = assertApiStatus(await apiCall(apiBase, '/scholarships', {
     method: 'POST',
     token: admin.token,
     body: {
@@ -322,12 +365,12 @@ export async function runAcceptance() {
         eligibleDepartments: ['CSE'],
       },
     },
-  });
-  assert(schGpaRes.status === 201 && schGpaRes.json?.scholarship?._id, `Create GPA scholarship failed (${schGpaRes.status})`);
+  }), 201, 'Create GPA scholarship failed');
+  assert(Boolean(schGpaRes.json?.scholarship?._id), formatApiFailure(schGpaRes, 'Create GPA scholarship missing scholarship._id'));
   const schGpaId = schGpaRes.json.scholarship._id;
-  assert((await apiCall(apiBase, `/scholarships/${schGpaId}/publish`, { method: 'PUT', token: admin.token })).status === 200, 'Publish GPA scholarship failed');
+  assertApiStatus(await apiCall(apiBase, `/scholarships/${schGpaId}/publish`, { method: 'PUT', token: admin.token }), 200, 'Publish GPA scholarship failed');
 
-  const schOpenRes = await apiCall(apiBase, '/scholarships', {
+  const schOpenRes = assertApiStatus(await apiCall(apiBase, '/scholarships', {
     method: 'POST',
     token: admin.token,
     body: {
@@ -338,64 +381,57 @@ export async function runAcceptance() {
       deadline,
       eligibility: { minCGPA: null, eligibleDepartments: ['CSE'] },
     },
-  });
-  assert(schOpenRes.status === 201 && schOpenRes.json?.scholarship?._id, `Create non-GPA scholarship failed (${schOpenRes.status})`);
+  }), 201, 'Create non-GPA scholarship failed');
+  assert(Boolean(schOpenRes.json?.scholarship?._id), formatApiFailure(schOpenRes, 'Create non-GPA scholarship missing scholarship._id'));
   const schOpenId = schOpenRes.json.scholarship._id;
-  assert((await apiCall(apiBase, `/scholarships/${schOpenId}/publish`, { method: 'PUT', token: admin.token })).status === 200, 'Publish open scholarship failed');
+  assertApiStatus(await apiCall(apiBase, `/scholarships/${schOpenId}/publish`, { method: 'PUT', token: admin.token }), 200, 'Publish open scholarship failed');
 
   // Unverified student must be blocked from GPA/academic-gated placement & scholarship, yet allowed on non-GPA scholarship
-  const unverifiedApplyOpp = await apiCall(apiBase, `/applications/opportunity/${oppId}/apply`, { method: 'POST', token: student.token, body: { resumeUrl } });
-  assert(unverifiedApplyOpp.status === 400 && unverifiedApplyOpp.json?.code === 'VERIFICATION_REQUIRED', `Expected VERIFICATION_REQUIRED on unverified placement apply, got ${unverifiedApplyOpp.status} ${JSON.stringify(unverifiedApplyOpp.json)}`);
+  const unverifiedApplyOpp = assertApiStatus(await apiCall(apiBase, `/applications/opportunity/${oppId}/apply`, { method: 'POST', token: student.token, body: { resumeUrl } }), 400, 'Expected unverified placement apply rejection');
+  assert(unverifiedApplyOpp.json?.code === 'VERIFICATION_REQUIRED', formatApiFailure(unverifiedApplyOpp, 'Expected VERIFICATION_REQUIRED on unverified placement apply'));
 
-  const unverifiedApplySch = await apiCall(apiBase, `/scholarships/${schGpaId}/apply`, { method: 'POST', token: student.token, body: { annualIncome: 100000 } });
-  assert(unverifiedApplySch.status === 400 && unverifiedApplySch.json?.code === 'VERIFICATION_REQUIRED', `Expected VERIFICATION_REQUIRED on unverified GPA scholarship apply, got ${unverifiedApplySch.status}`);
+  const unverifiedApplySch = assertApiStatus(await apiCall(apiBase, `/scholarships/${schGpaId}/apply`, { method: 'POST', token: student.token, body: { annualIncome: 100000 } }), 400, 'Expected unverified GPA scholarship apply rejection');
+  assert(unverifiedApplySch.json?.code === 'VERIFICATION_REQUIRED', formatApiFailure(unverifiedApplySch, 'Expected VERIFICATION_REQUIRED on unverified GPA scholarship apply'));
 
-  const unverifiedOpenSch = await apiCall(apiBase, `/scholarships/${schOpenId}/apply`, { method: 'POST', token: student.token, body: { annualIncome: 100000 } });
-  assert(unverifiedOpenSch.status === 201, `Non-GPA scholarship should allow unverified student, got ${unverifiedOpenSch.status}`);
+  assertApiStatus(await apiCall(apiBase, `/scholarships/${schOpenId}/apply`, { method: 'POST', token: student.token, body: { annualIncome: 100000 } }), 201, 'Non-GPA scholarship should allow unverified student');
 
   // Coordinator must receive 403 trying to verify academics
-  const coordVerify = await apiCall(apiBase, `/profile/${student.user._id}/academic-verification`, {
+  assertApiStatus(await apiCall(apiBase, `/profile/${student.user._id}/academic-verification`, {
     method: 'PUT',
     token: coordinator.token,
     body: { values: acadPayload },
-  });
-  assert(coordVerify.status === 403, `Coordinator verification must return 403, got ${coordVerify.status}`);
+  }), 403, 'Coordinator academic verification rejection check failed');
 
   // Assigned advisor lists advisee and verifies academics
-  const advisees = await apiCall(apiBase, '/users/advisor/students', { token: advisor.token });
-  assert(advisees.status === 200 && advisees.json?.students?.some((s) => String(s._id) === String(student.user._id)), 'Assigned QA student missing from advisor roster');
+  const advisees = assertApiStatus(await apiCall(apiBase, '/users/advisor/students', { token: advisor.token }), 200, 'Fetch advisor advisees failed');
+  assert(advisees.json?.students?.some((s) => String(s._id) === String(student.user._id)), 'Assigned QA student missing from advisor roster');
 
-  const advisorVerify = await apiCall(apiBase, `/profile/${student.user._id}/academic-verification`, {
+  assertApiStatus(await apiCall(apiBase, `/profile/${student.user._id}/academic-verification`, {
     method: 'PUT',
     token: advisor.token,
     body: { values: acadPayload },
-  });
-  assert(advisorVerify.status === 200, `Assigned advisor academic verification failed (${advisorVerify.status})`);
+  }), 200, 'Assigned advisor academic verification failed');
 
   // Verified student now succeeds on placement and GPA scholarship
-  const matchOpp10 = await apiCall(apiBase, '/opportunities/matching', { token: student.token });
+  const matchOpp10 = assertApiStatus(await apiCall(apiBase, '/opportunities/matching', { token: student.token }), 200, 'Fetch matching opportunities failed');
   const matchedOpp10 = matchOpp10.json?.opportunities?.find((o) => String(o._id) === String(oppId));
   assertMatchingItemEligible(matchedOpp10, '8.8/10.0 verified student vs 7.5/10.0 placement threshold');
-  const verifiedApplyOpp = await apiCall(apiBase, `/applications/opportunity/${oppId}/apply`, { method: 'POST', token: student.token, body: { resumeUrl } });
-  assert(verifiedApplyOpp.status === 201, `Verified placement apply failed (${verifiedApplyOpp.status})`);
-  const verifiedApplySch = await apiCall(apiBase, `/scholarships/${schGpaId}/apply`, { method: 'POST', token: student.token, body: { annualIncome: 100000 } });
-  assert(verifiedApplySch.status === 201, `Verified GPA scholarship apply failed (${verifiedApplySch.status})`);
+  assertApiStatus(await apiCall(apiBase, `/applications/opportunity/${oppId}/apply`, { method: 'POST', token: student.token, body: { resumeUrl } }), 201, 'Verified placement apply failed');
+  assertApiStatus(await apiCall(apiBase, `/scholarships/${schGpaId}/apply`, { method: 'POST', token: student.token, body: { annualIncome: 100000 } }), 201, 'Verified GPA scholarship apply failed');
 
   // Admin GPA scale switch (10 -> 4) & threshold equivalence check, plus dedicated 4.0-scale scholarship application
-  assert((await apiCall(apiBase, '/profile/me', { method: 'PUT', token: student.token, body: { gpa: 3.6 } })).status === 200, 'Lower GPA pre-scale check failed');
-  const scale4 = await apiCall(apiBase, `/profile/${student.user._id}/gpa-scale`, { method: 'PUT', token: admin.token, body: { gpaScale: 4, reason: 'Staging QA 4.0 scale check' } });
-  assert(scale4.status === 200, `Admin gpaScale=4 update failed (${scale4.status})`);
-  const unverifiedMatch4 = await apiCall(apiBase, '/scholarships/matching', { token: student.token });
+  assertApiStatus(await apiCall(apiBase, '/profile/me', { method: 'PUT', token: student.token, body: { gpa: 3.6 } }), 200, 'Lower GPA pre-scale check failed');
+  assertApiStatus(await apiCall(apiBase, `/profile/${student.user._id}/gpa-scale`, { method: 'PUT', token: admin.token, body: { gpaScale: 4, reason: 'Staging QA 4.0 scale check' } }), 200, 'Admin gpaScale=4 update failed');
+  const unverifiedMatch4 = assertApiStatus(await apiCall(apiBase, '/scholarships/matching', { token: student.token }), 200, 'Fetch 4.0-unverified matching scholarships failed');
   const unverifiedEntry4 = unverifiedMatch4.json?.scholarships?.find((s) => String(s._id) === String(schGpaId));
   assert(unverifiedEntry4?.isEligible === false && unverifiedEntry4?.eligibilityCode === 'VERIFICATION_REQUIRED', 'Expected 4.0 scale switch to require advisor re-verification');
 
-  const verifyScale4 = await apiCall(apiBase, `/profile/${student.user._id}/academic-verification`, { method: 'PUT', token: advisor.token, body: { values: { gpa: 3.6, gpaScale: 4 } } });
-  assert(verifyScale4.status === 200, `Re-verify 4.0 scale failed (${verifyScale4.status})`);
-  const match4 = await apiCall(apiBase, '/scholarships/matching', { token: student.token });
+  assertApiStatus(await apiCall(apiBase, `/profile/${student.user._id}/academic-verification`, { method: 'PUT', token: advisor.token, body: { values: { gpa: 3.6, gpaScale: 4 } } }), 200, 'Re-verify 4.0 scale failed');
+  const match4 = assertApiStatus(await apiCall(apiBase, '/scholarships/matching', { token: student.token }), 200, 'Fetch 4.0-verified matching scholarships failed');
   const matchedEntry = match4.json?.scholarships?.find((s) => String(s._id) === String(schGpaId));
   assertScholarshipMatchEligible(matchedEntry);
 
-  const sch4Create = await apiCall(apiBase, '/scholarships', {
+  const sch4Create = assertApiStatus(await apiCall(apiBase, '/scholarships', {
     method: 'POST',
     token: admin.token,
     body: {
@@ -410,24 +446,23 @@ export async function runAcceptance() {
         eligibleDepartments: ['CSE'],
       },
     },
-  });
-  assert(sch4Create.status === 201, `Create 4.0-scale scholarship failed (${sch4Create.status})`);
+  }), 201, 'Create 4.0-scale scholarship failed');
   const schScale4Id = sch4Create.json?.scholarship?._id;
-  assert(Boolean(schScale4Id), 'Missing created 4.0-scale scholarship id');
-  assert((await apiCall(apiBase, `/scholarships/${schScale4Id}/publish`, { method: 'PUT', token: admin.token })).status === 200, 'Publish 4.0-scale scholarship failed');
-  const applyScale4 = await apiCall(apiBase, `/scholarships/${schScale4Id}/apply`, { method: 'POST', token: student.token, body: { annualIncome: 100000 } });
-  assert(applyScale4.status === 201, `4.0-scale scholarship apply failed (${applyScale4.status})`);
+  assert(Boolean(schScale4Id), formatApiFailure(sch4Create, 'Missing created 4.0-scale scholarship id'));
+  assertApiStatus(await apiCall(apiBase, `/scholarships/${schScale4Id}/publish`, { method: 'PUT', token: admin.token }), 200, 'Publish 4.0-scale scholarship failed');
+  const applyScale4 = assertApiStatus(await apiCall(apiBase, `/scholarships/${schScale4Id}/apply`, { method: 'POST', token: student.token, body: { annualIncome: 100000 } }), 201, '4.0-scale scholarship apply failed');
   const snap4 = applyScale4.json?.application?.eligibilitySnapshot;
   assert(snap4?.gpaScale === 4 && snap4?.cgpa === 3.6, `Expected 4.0-scale snapshot (3.6/4), got ${JSON.stringify(snap4)}`);
 
-  for (const closePath of [`/opportunities/${oppId}/close`, `/scholarships/${schGpaId}/close`, `/scholarships/${schScale4Id}/close`]) {
-    assert((await apiCall(apiBase, closePath, { method: 'PUT', token: admin.token })).status === 200, `Close temporary QA item failed: ${closePath}`);
+  for (const closePath of [`/opportunities/${oppId}/close`, `/scholarships/${schGpaId}/close`, `/scholarships/${schOpenId}/close`, `/scholarships/${schScale4Id}/close`]) {
+    assertApiStatus(await apiCall(apiBase, closePath, { method: 'PUT', token: admin.token }), 200, `Close temporary QA item failed: ${closePath}`);
   }
 
-  assert((await apiCall(apiBase, `/profile/${student.user._id}/gpa-scale`, { method: 'PUT', token: admin.token, body: { gpaScale: 10, reason: 'Restore staging QA 10.0 scale' } })).status === 200);
-  assert((await apiCall(apiBase, '/profile/me', { method: 'PUT', token: student.token, body: acadPayload })).status === 200);
-  assert((await apiCall(apiBase, `/profile/${student.user._id}/academic-verification`, { method: 'PUT', token: advisor.token, body: { values: acadPayload } })).status === 200);
+  assertApiStatus(await apiCall(apiBase, `/profile/${student.user._id}/gpa-scale`, { method: 'PUT', token: admin.token, body: { gpaScale: 10, reason: 'Restore staging QA 10.0 scale' } }), 200, 'Restore 10.0 scale failed');
+  assertApiStatus(await apiCall(apiBase, '/profile/me', { method: 'PUT', token: student.token, body: acadPayload }), 200, 'Restore academic profile values failed');
+  assertApiStatus(await apiCall(apiBase, `/profile/${student.user._id}/academic-verification`, { method: 'PUT', token: advisor.token, body: { values: acadPayload } }), 200, 'Restore advisor academic verification failed');
   report.checks.academicAndEligibility = 'PASS';
+  logStepPass('3-4/8', 'Academic verification & placement/scholarship eligibility (10.0 and 4.0 scales)');
 
   // 5. Assigned-advisor OD Approval
   const odCreate = await apiCall(apiBase, '/od/request', {
@@ -435,7 +470,8 @@ export async function runAcceptance() {
     token: student.token,
     body: { eventName: `QA Tech Symposium ${ts}`, eventDate: new Date(Date.now() + 86400000).toISOString() },
   });
-  assert(odCreate.status === 201 && odCreate.json?.odRequest?._id, `OD submit failed (${odCreate.status})`);
+  assertApiStatus(odCreate, 201, 'OD submit failed');
+  assert(Boolean(odCreate.json?.odRequest?._id), formatApiFailure(odCreate, 'OD submit missing odRequest._id'));
   const odId = odCreate.json.odRequest._id;
 
   const coordApprove = await apiCall(apiBase, `/od/review/${odId}`, {
@@ -443,17 +479,19 @@ export async function runAcceptance() {
     token: coordinator.token,
     body: { status: 'Approved', remarks: 'Unauthorized reviewer check' },
   });
-  assert(coordApprove.status === 403, `Expected 403 for unassigned reviewer on OD, got ${coordApprove.status}`);
+  assertApiStatus(coordApprove, 403, 'Expected 403 for unassigned coordinator reviewing OD');
 
   const advisorApprove = await apiCall(apiBase, `/od/review/${odId}`, {
     method: 'PUT',
     token: advisor.token,
     body: { status: 'Approved', remarks: 'Verified by assigned staging advisor' },
   });
-  assert(advisorApprove.status === 200, `Assigned advisor OD approval failed (${advisorApprove.status})`);
+  assertApiStatus(advisorApprove, 200, 'Assigned advisor OD approval failed');
   const myOds = await apiCall(apiBase, '/od/my', { token: student.token });
+  assertApiStatus(myOds, 200, 'Student /od/my fetch failed');
   assert(myOds.json?.ods?.some((o) => String(o._id) === String(odId) && o.status === 'Approved'), 'Student OD view did not reflect Approved status');
   report.checks.assignedAdvisorOdApproval = 'PASS';
+  logStepPass('5/8', 'Assigned-advisor OD approval (unassigned coordinator 403 -> advisor 200)');
 
   // 6. Staff / Support Workflows
   const tktRes = await apiCall(apiBase, '/tickets', {
@@ -461,21 +499,42 @@ export async function runAcceptance() {
     token: student.token,
     body: { subject: `QA Multi-Role Ticket ${ts}`, description: 'Verify staff triage and resolution on staging.', category: 'Academic', priority: 'medium', targetRole: 'admin' },
   });
-  assert(tktRes.status === 201 && tktRes.json?.ticket?._id, `Support ticket create failed (${tktRes.status})`);
+  assertApiStatus(tktRes, 201, 'Support ticket create failed');
+  assert(Boolean(tktRes.json?.ticket?._id), formatApiFailure(tktRes, 'Support ticket create missing ticket._id'));
   const tktId = tktRes.json.ticket._id;
-  assert((await apiCall(apiBase, '/tickets/all', { token: admin.token })).status === 200, 'Admin /tickets/all failed');
-  assert((await apiCall(apiBase, `/tickets/${tktId}/assign`, { method: 'PATCH', token: admin.token, body: { assignedToId: admin.user._id } })).status === 200, 'Admin ticket assign failed');
-  assert((await apiCall(apiBase, `/tickets/${tktId}/reply`, { method: 'POST', token: admin.token, body: { message: 'Staging QA staff acknowledgment.' } })).status === 200, 'Admin ticket reply failed');
-  assert((await apiCall(apiBase, `/tickets/${tktId}/status`, { method: 'PATCH', token: admin.token, body: { status: 'resolved', resolutionNote: 'Verified cleanly in staging QA.' } })).status === 200, 'Admin ticket resolve failed');
+  const ticketsAllRes = await apiCall(apiBase, '/tickets/all', { token: admin.token });
+  assertApiStatus(ticketsAllRes, 200, 'Admin /tickets/all failed');
+  assert(ticketsAllRes.json?.tickets?.some((t) => String(t._id) === String(tktId)), 'Created QA ticket missing from admin /tickets/all response');
+  const assignRes = await apiCall(apiBase, `/tickets/${tktId}/assign`, { method: 'PATCH', token: admin.token, body: { assignedToId: admin.user._id } });
+  assertApiStatus(assignRes, 200, 'Admin ticket assign failed');
+  const replyRes = await apiCall(apiBase, `/tickets/${tktId}/reply`, { method: 'POST', token: admin.token, body: { message: 'Staging QA staff acknowledgment.' } });
+  assertTicketReplyResponse(replyRes);
+  const ticketThreadRes = await apiCall(apiBase, `/tickets/${tktId}`, { token: admin.token });
+  assertApiStatus(ticketThreadRes, 200, 'Admin GET /tickets/:id after reply failed');
+  assert(
+    ticketThreadRes.json?.ticket?.status === 'waiting_for_response'
+    && Array.isArray(ticketThreadRes.json?.messages)
+    && ticketThreadRes.json.messages.length >= 2,
+    'Admin ticket reply state/messages not persisted cleanly'
+  );
+  const resolveRes = await apiCall(apiBase, `/tickets/${tktId}/status`, { method: 'PATCH', token: admin.token, body: { status: 'resolved', resolutionNote: 'Verified cleanly in staging QA.' } });
+  assertApiStatus(resolveRes, 200, 'Admin ticket resolve failed');
+  assert(resolveRes.json?.ticket?.status === 'resolved', 'Ticket status was not updated to resolved');
+  const closeRes = await apiCall(apiBase, `/tickets/${tktId}/status`, { method: 'PATCH', token: admin.token, body: { status: 'closed' } });
+  assertApiStatus(closeRes, 200, 'Admin ticket close failed');
+  assert(closeRes.json?.ticket?.status === 'closed', 'Ticket status was not updated to closed');
   const contactList = await apiCall(apiBase, '/support/contact', { token: admin.token });
-  assert(contactList.status === 200 && Array.isArray(contactList.json?.messages || contactList.json?.contactMessages), 'Admin contact inbox list failed');
+  assertApiStatus(contactList, 200, 'Admin contact inbox list failed');
+  assert(Array.isArray(contactList.json?.messages || contactList.json?.contactMessages), 'Admin contact inbox missing messages array');
   report.checks.staffAndSupport = 'PASS';
+  logStepPass('6/8', 'Support tickets & contact inbox (create 201 -> assign 200 -> reply 201 -> resolve/close 200)');
 
   // 7. Browser UI check on Admin & Faculty portals
   const pwUrl = pathToFileURL(path.resolve(process.cwd(), 'testing/node_modules/playwright/index.mjs')).href;
   const { chromium } = await import(pwUrl);
-  const { sawStagingApi, sawProdApi, uiErrors } = await openStagingUiSession(chromium, frontendUrl, apiBase, async (browser) => {
+  const { sawStagingApi, sawProdApi, uiErrors, uiApiFailures } = await openStagingUiSession(chromium, frontendUrl, apiBase, async (browser) => {
     const errors = [];
+    const apiFailures = [];
     let sawStg = false;
     let sawPrd = false;
     const context = await browser.newContext();
@@ -485,6 +544,13 @@ export async function runAcceptance() {
       if (req.url().startsWith(apiBase)) sawStg = true;
       if (req.url().includes('scholrboard.onrender.com')) sawPrd = true;
     });
+    page.on('response', (res) => {
+      if (res.url().startsWith(apiBase) && res.status() >= 400) {
+        const pathname = new URL(res.url()).pathname;
+        const reqId = res.headers()['rndr-id'] || res.headers()['x-request-id'] || 'none';
+        apiFailures.push(`${res.request().method()} ${pathname} -> HTTP ${res.status()} (requestId=${reqId})`);
+      }
+    });
 
     await page.goto(`${frontendUrl}/login/faculty`, { waitUntil: 'networkidle' });
     await page.locator('#faculty-login-email').fill(advisorEmail);
@@ -492,6 +558,7 @@ export async function runAcceptance() {
     await page.getByRole('button', { name: 'Sign in' }).click();
     await page.waitForURL((u) => u.pathname.startsWith('/faculty'), { timeout: 25_000 });
     await page.goto(`${frontendUrl}/faculty/od-approvals`, { waitUntil: 'networkidle' });
+    await page.getByRole('heading', { name: 'On-Duty (OD) Approvals' }).waitFor({ state: 'visible', timeout: 15_000 });
 
     await page.evaluate(() => localStorage.clear());
     await page.goto(`${frontendUrl}/login/admin`, { waitUntil: 'networkidle' });
@@ -500,10 +567,15 @@ export async function runAcceptance() {
     await page.getByRole('button', { name: 'Sign in' }).click();
     await page.waitForURL((u) => u.pathname.startsWith('/admin'), { timeout: 25_000 });
     await page.goto(`${frontendUrl}/admin/support`, { waitUntil: 'networkidle' });
-    return { sawStagingApi: sawStg, sawProdApi: sawPrd, uiErrors: errors };
+    await page.getByRole('heading', { name: /Support Management/i }).waitFor({ state: 'visible', timeout: 15_000 });
+    return { sawStagingApi: sawStg, sawProdApi: sawPrd, uiErrors: errors, uiApiFailures: apiFailures };
   });
-  assert(sawStagingApi && !sawProdApi && uiErrors.length === 0, `UI portal check failed (staging=${sawStagingApi}, prod=${sawProdApi}, errors=${uiErrors.length})`);
+  assert(
+    sawStagingApi && !sawProdApi && uiErrors.length === 0 && uiApiFailures.length === 0,
+    `UI portal check failed (staging=${sawStagingApi}, prod=${sawProdApi}, pageErrors=${uiErrors.length}, apiFailures=${JSON.stringify(uiApiFailures)})`
+  );
   report.checks.facultyAdminPortalUi = 'PASS';
+  logStepPass('7/8', 'Faculty & Admin portal UI -> staging API with 0 prod calls and 0 errors');
 
   // 8. Allowlisted student password-reset delivery & optional browser reset-link consumption
   const triggerReset = process.argv.includes('--trigger-reset') || process.argv.includes('--interactive-reset');
@@ -512,13 +584,14 @@ export async function runAcceptance() {
       method: 'POST',
       body: { email: studentEmail, portalRole: 'student' },
     });
-    assert(fpRes.status === 200, `Allowlisted student forgot-password returned ${fpRes.status}`);
+    assertApiStatus(fpRes, 200, 'Allowlisted student forgot-password trigger failed');
     report.checks.allowlistedForgotPasswordTrigger = 'PASS';
+    logStepPass('8a/8', 'Allowlisted student forgot-password request accepted (HTTP 200)');
   }
 
   let resetInput = (process.env.QA_RESET_LINK_OR_TOKEN || '').trim();
   if (!resetInput && process.argv.includes('--interactive-reset')) {
-    resetInput = await promptHiddenLine('\nStaging password-reset email sent. Paste the reset URL or token from your inbox (hidden, Enter to skip): ');
+    resetInput = await promptHiddenLine('\nStaging password-reset email sent. Paste the reset URL or token from your inbox (input hidden, Enter to skip): ');
   }
   const resetToken = extractResetToken(resetInput);
   if (resetToken) {
@@ -531,21 +604,23 @@ export async function runAcceptance() {
       const resetRespPromise = page.waitForResponse((r) => r.url().endsWith('/api/auth/reset-password') && r.request().method() === 'POST', { timeout: 30_000 });
       await page.getByRole('button', { name: 'Reset Password' }).click();
       const resetResp = await resetRespPromise;
-      assert(resetResp.status() === 200, `Browser /reset-password API returned ${resetResp.status()}`);
+      const reqId = resetResp.headers()['rndr-id'] || resetResp.headers()['x-request-id'] || 'none';
+      assert(resetResp.status() === 200, `Browser /reset-password API returned HTTP ${resetResp.status()} (requestId=${reqId})`);
       await page.getByText('Password reset successful').waitFor({ state: 'visible', timeout: 15_000 });
     });
 
     const oldLogin = await apiCall(apiBase, '/auth/login', { method: 'POST', body: { email: studentEmail, password: studentPass, portalRole: 'student' } });
-    assert(oldLogin.status === 401, `Expected old password rejected with 401 after reset, got ${oldLogin.status}`);
+    assertApiStatus(oldLogin, 401, 'Old password rejection check failed after reset');
 
     const newLogin = await loginRole(apiBase, studentEmail, rotatedPassword, 'student');
     assert(Boolean(newLogin.token), 'Expected new rotated password login to succeed');
 
     const reuseRes = await apiCall(apiBase, '/auth/reset-password', { method: 'POST', body: { token: resetToken, password: `Another#${ts}!` } });
-    assert(reuseRes.status === 400, `Expected consumed reset token reuse rejected with 400, got ${reuseRes.status}`);
+    assertApiStatus(reuseRes, 400, 'Consumed reset token reuse check failed');
 
     report.checks.passwordRecoveryConsumption = 'PASS';
     report.note = 'Student QA password rotated via reset-link verification; update SCHOLR_QA_STUDENT_PASSWORD or re-seed if preserving original password.';
+    logStepPass('8b/8', 'Inbox reset-link consumption, old-password 401, new-password login, and token-reuse 400');
   } else if (triggerReset) {
     report.checks.passwordRecoveryConsumption = 'PENDING_INBOX_TOKEN';
   }

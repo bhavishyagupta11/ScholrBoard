@@ -11,6 +11,9 @@ import OdRequest from '../../models/OdRequest.js';
 import Profile from '../../models/Profile.js';
 import User from '../../models/User.js';
 import AiChatHistory from '../../models/AiChatHistory.js';
+import SupportTicket from '../../models/SupportTicket.js';
+import SupportTicketMessage from '../../models/SupportTicketMessage.js';
+import Notification from '../../models/Notification.js';
 import ScholarshipApplication from '../../models/ScholarshipApplication.js';
 import Asset from '../../models/DocumentAsset.js';
 import Deletion from '../../models/DocumentDeletion.js';
@@ -18,6 +21,7 @@ import { createActivity, updateActivity } from '../../controllers/activityContro
 import { createOdRequest, updateOdRequest } from '../../controllers/odController.js';
 import { verifyAcademics } from '../../controllers/profileController.js';
 import { getScholarshipApplications } from '../../controllers/scholarshipController.js';
+import { replyToTicket } from '../../controllers/ticketController.js';
 import { academicEligibility } from '../../services/academicPolicy.js';
 import { evaluatePlacementEligibility, evaluateScholarshipEligibility } from '../../services/eligibilityService.js';
 import { validateGeminiModels, logEnvPresence, validateStagingEmailAllowlist } from '../../config/env.js';
@@ -26,6 +30,10 @@ import {
   extractResetToken,
   assertScholarshipMatchEligible,
   assertMatchingItemEligible,
+  assertTicketReplyResponse,
+  assertApiStatus,
+  sanitizeApiBody,
+  formatApiFailure,
 } from '../../../testing/scripts/verify-staging-acceptance.mjs';
 import { resolveSyncErrorStatus } from '../../controllers/developerSyncController.js';
 import { fetchGithubMetrics } from '../../services/providers/githubProvider.js';
@@ -1048,6 +1056,107 @@ describe('V14 Code-Review Findings A–H Verification', () => {
       () => assertScholarshipMatchEligible(unverifiedShape),
       /VERIFICATION_REQUIRED/
     );
+  });
+
+  it('Admin ticket reply returns HTTP 201 even if notification write fails and runner asserts 201 with sanitized diagnostics', async () => {
+    const ticketId = new mongoose.Types.ObjectId();
+    const adminId = new mongoose.Types.ObjectId();
+    const studentId = new mongoose.Types.ObjectId();
+    const messageId = new mongoose.Types.ObjectId();
+
+    const origFindTicket = SupportTicket.findById;
+    const origMsgCreate = SupportTicketMessage.create;
+    const origTicketUpdate = SupportTicket.findByIdAndUpdate;
+    const origMsgFind = SupportTicketMessage.findById;
+    const origNotifCreate = Notification.create;
+    try {
+      SupportTicket.findById = async () => ({
+        _id: ticketId,
+        ticketNumber: 'TKT-20261203-0001',
+        subject: 'Private subject text',
+        status: 'in_progress',
+        createdBy: studentId,
+        assignedTo: adminId,
+      });
+      SupportTicketMessage.create = async () => ({ _id: messageId });
+      SupportTicket.findByIdAndUpdate = async () => ({ _id: ticketId, status: 'waiting_for_response' });
+      Notification.create = async () => {
+        throw new Error('Notification write unavailable');
+      };
+      SupportTicketMessage.findById = () => ({
+        populate: async () => ({
+          _id: messageId,
+          ticketId,
+          senderId: { _id: adminId, name: 'QA Admin', role: 'admin' },
+          message: 'Private acknowledgment content',
+          isInternal: false,
+        }),
+      });
+
+      const req = {
+        params: { id: String(ticketId) },
+        body: { message: 'Private acknowledgment content' },
+        user: { _id: adminId, role: 'admin', name: 'QA Admin' },
+      };
+      const res = {
+        statusCode: 200,
+        body: null,
+        status(code) { this.statusCode = code; return this; },
+        json(payload) { this.body = payload; return this; },
+      };
+
+      await replyToTicket(req, res);
+      assert.equal(res.statusCode, 201);
+      assert.doesNotThrow(() => assertTicketReplyResponse({
+        method: 'POST',
+        pathname: `/tickets/${ticketId}/reply`,
+        status: res.statusCode,
+        ok: true,
+        requestId: 'rndr-ticket-201',
+        json: res.body,
+      }));
+
+      // Regression guard: legacy 200 expectation or missing ticketMessage fails with sanitized details and zero private content leakage
+      assert.throws(
+        () => assertTicketReplyResponse({
+          method: 'POST',
+          pathname: `/tickets/${ticketId}/reply`,
+          status: 200,
+          ok: true,
+          requestId: 'rndr-legacy-200',
+          json: res.body,
+        }),
+        /expected HTTP 201.*got HTTP 200.*rndr-legacy-200/
+      );
+
+      const safeSummary = sanitizeApiBody({
+        success: false,
+        code: 'INTERNAL_ERROR',
+        message: 'Safe server error',
+        ticketMessage: { message: 'SECRET_PRIVATE_TICKET_BODY' },
+        token: 'SECRET_JWT_TOKEN',
+      });
+      assert.deepEqual(safeSummary, { success: false, code: 'INTERNAL_ERROR', message: 'Safe server error' });
+      const formatted = formatApiFailure({
+        method: 'POST',
+        pathname: `/tickets/${ticketId}/reply`,
+        status: 500,
+        requestId: 'rndr-500-trace',
+        json: { success: false, message: 'Failed to add reply.', ticketMessage: { message: 'SECRET_PRIVATE_TICKET_BODY' } },
+      }, 'Admin ticket reply failed');
+      assert.match(formatted, /HTTP 500.*requestId=rndr-500-trace/);
+      assert.equal(formatted.includes('SECRET_PRIVATE_TICKET_BODY'), false);
+      assert.throws(
+        () => assertApiStatus({ method: 'GET', pathname: '/tickets/all', status: 403, requestId: 'rndr-403', json: { message: 'Forbidden' } }, 200, 'Admin list'),
+        /expected HTTP 200.*GET \/tickets\/all, got HTTP 403.*rndr-403/
+      );
+    } finally {
+      SupportTicket.findById = origFindTicket;
+      SupportTicketMessage.create = origMsgCreate;
+      SupportTicket.findByIdAndUpdate = origTicketUpdate;
+      SupportTicketMessage.findById = origMsgFind;
+      Notification.create = origNotifCreate;
+    }
   });
 
   it('Coding sync error classification maps GitHub 403 rate limits and LeetCode 429 rate limits cleanly instead of 500', async () => {
