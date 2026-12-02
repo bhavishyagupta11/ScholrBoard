@@ -23,13 +23,21 @@ const fetchJson = async (url, token, retries = 2) => {
       const res = await fetch(url, { headers, signal: controller.signal }).finally(() => clearTimeout(timeout));
       
       if (res.status === 404) {
-        throw new Error('profile not found');
+        throw Object.assign(new Error('profile not found'), { statusCode: 404 });
       }
       if (res.status === 429) {
-        throw new Error('rate limit exceeded');
+        throw Object.assign(new Error('rate limit exceeded'), { statusCode: 429 });
+      }
+      if (res.status === 403) {
+        const remaining = res.headers?.get?.('x-ratelimit-remaining');
+        const bodyText = typeof res.text === 'function' ? await res.text().catch(() => '') : '';
+        if (remaining === '0' || /rate limit/i.test(bodyText)) {
+          throw Object.assign(new Error('rate limit exceeded'), { statusCode: 429 });
+        }
+        throw Object.assign(new Error('API error (403)'), { statusCode: 502 });
       }
       if (!res.ok) {
-        throw new Error(`API error (${res.status})`);
+        throw Object.assign(new Error(`API error (${res.status})`), { statusCode: 502 });
       }
       return await res.json();
     } catch (err) {
@@ -70,20 +78,21 @@ export const fetchGraphQL = async (query, variables, token, retries = 2) => {
       }).finally(() => clearTimeout(timeout));
 
       if (res.status === 401 || res.status === 403) {
-        const errorText = await res.text().catch(() => '');
-        if (errorText.toLowerCase().includes('rate limit')) {
-          throw new Error('rate limit exceeded');
+        const remaining = res.headers?.get?.('x-ratelimit-remaining');
+        const errorText = typeof res.text === 'function' ? await res.text().catch(() => '') : '';
+        if (remaining === '0' || errorText.toLowerCase().includes('rate limit')) {
+          throw Object.assign(new Error('rate limit exceeded'), { statusCode: 429 });
         }
-        throw new Error('GitHub authentication failed or token expired');
+        throw Object.assign(new Error('GitHub authentication failed or token expired'), { statusCode: 503 });
       }
       if (res.status === 404) {
-        throw new Error('profile not found');
+        throw Object.assign(new Error('profile not found'), { statusCode: 404 });
       }
       if (res.status === 429) {
-        throw new Error('rate limit exceeded');
+        throw Object.assign(new Error('rate limit exceeded'), { statusCode: 429 });
       }
       if (!res.ok) {
-        throw new Error(`API error (${res.status})`);
+        throw Object.assign(new Error(`API error (${res.status})`), { statusCode: 502 });
       }
 
       const json = await res.json();

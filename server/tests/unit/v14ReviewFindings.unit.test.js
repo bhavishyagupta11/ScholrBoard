@@ -21,7 +21,10 @@ import { getScholarshipApplications } from '../../controllers/scholarshipControl
 import { academicEligibility } from '../../services/academicPolicy.js';
 import { evaluatePlacementEligibility, evaluateScholarshipEligibility } from '../../services/eligibilityService.js';
 import { validateGeminiModels, logEnvPresence, validateStagingEmailAllowlist } from '../../config/env.js';
-import { validateStagingTargets } from '../../../testing/scripts/verify-staging-acceptance.mjs';
+import { validateStagingTargets, extractResetToken } from '../../../testing/scripts/verify-staging-acceptance.mjs';
+import { resolveSyncErrorStatus } from '../../controllers/developerSyncController.js';
+import { fetchGithubMetrics } from '../../services/providers/githubProvider.js';
+import { fetchLeetcodeMetrics } from '../../services/providers/leetcodeProvider.js';
 import { DEFAULT_GEMINI_FALLBACK_MODELS } from '../../config/geminiModels.js';
 import { processDeletion, processDueDeletions } from '../../services/documentDeletion.js';
 import { setGeminiClientFactoryForTest, extractCertificate, sendChatMessage } from '../../controllers/aiController.js';
@@ -977,5 +980,43 @@ describe('V14 Code-Review Findings A–H Verification', () => {
     assert.doesNotThrow(
       () => validateStagingTargets('https://scholrboard-staging.onrender.com/api', 'https://scholr-board-staging.vercel.app')
     );
+    assert.equal(extractResetToken('https://scholr-board-staging.vercel.app/reset-password?token=abc123token'), 'abc123token');
+    assert.equal(extractResetToken('rawtoken99'), 'rawtoken99');
+  });
+
+  it('Coding sync error classification maps GitHub 403 rate limits and LeetCode 429 rate limits cleanly instead of 500', async () => {
+    assert.equal(resolveSyncErrorStatus({ statusCode: 429, message: 'rate limit' }), 429);
+    assert.equal(resolveSyncErrorStatus(new Error('LeetCode API rate limit exceeded')), 429);
+    assert.equal(resolveSyncErrorStatus(new Error('GitHub profile not found for: nobody')), 404);
+    assert.equal(resolveSyncErrorStatus(new Error('GitHub authentication failed or token expired')), 503);
+    assert.equal(resolveSyncErrorStatus(new Error('API error (502)')), 502);
+    assert.equal(resolveSyncErrorStatus(new Error('Unexpected database glitch')), 500);
+
+    const origFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async () => ({
+        ok: false,
+        status: 403,
+        headers: new Headers({ 'x-ratelimit-remaining': '0' }),
+        text: async () => JSON.stringify({ message: 'API rate limit exceeded' }),
+      });
+      await assert.rejects(
+        () => fetchGithubMetrics('octocat'),
+        (err) => err.message === 'GitHub API rate limit exceeded' && resolveSyncErrorStatus(err) === 429
+      );
+
+      globalThis.fetch = async () => ({
+        ok: false,
+        status: 429,
+        headers: new Headers(),
+        text: async () => 'Too Many Requests',
+      });
+      await assert.rejects(
+        () => fetchLeetcodeMetrics('neal_wu'),
+        (err) => err.message === 'LeetCode API rate limit exceeded' && resolveSyncErrorStatus(err) === 429
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

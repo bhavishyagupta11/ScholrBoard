@@ -10,6 +10,16 @@ const COOLDOWN_MS = 15 * 60 * 1000;
 // Failure Throttling Window: 15 minutes
 const FAILURE_WINDOW_MS = 15 * 60 * 1000;
 
+export const resolveSyncErrorStatus = (error) => {
+  if (error?.statusCode) return error.statusCode;
+  const msg = String(error?.message || '').toLowerCase();
+  if (msg.includes('rate limit')) return 429;
+  if (msg.includes('not found')) return 404;
+  if (msg.includes('authentication failed') || msg.includes('token') || msg.includes('unauthorized')) return 503;
+  if (msg.includes('api error') || msg.includes('timed out') || msg.includes('abort') || msg.includes('fetch')) return 502;
+  return 500;
+};
+
 const verifyThrottlingAndCooldown = (profile, platform) => {
   const now = Date.now();
 
@@ -88,7 +98,7 @@ export const syncGithub = async (req, res) => {
     }
 
   } catch (error) {
-    const status = error.statusCode || 500;
+    const status = resolveSyncErrorStatus(error);
     const cleanMessage = status === 500 ? 'GitHub synchronization failed' : error.message;
     return res.status(status).json({ success: false, message: cleanMessage });
   }
@@ -136,7 +146,7 @@ export const syncLeetcode = async (req, res) => {
     }
 
   } catch (error) {
-    const status = error.statusCode || 500;
+    const status = resolveSyncErrorStatus(error);
     const cleanMessage = status === 500 ? 'LeetCode synchronization failed' : error.message;
     return res.status(status).json({ success: false, message: cleanMessage });
   }
@@ -184,7 +194,7 @@ export const syncCodeforces = async (req, res) => {
     }
 
   } catch (error) {
-    const status = error.statusCode || 500;
+    const status = resolveSyncErrorStatus(error);
     const cleanMessage = status === 500 ? 'Codeforces synchronization failed' : error.message;
     return res.status(status).json({ success: false, message: cleanMessage });
   }
@@ -217,7 +227,7 @@ export const syncLinkedin = async (req, res) => {
       await releaseSyncLock(userId);
     }
   } catch (error) {
-    const status = error.statusCode || 500;
+    const status = resolveSyncErrorStatus(error);
     const cleanMessage = status === 500 ? 'LinkedIn synchronization failed' : error.message;
     return res.status(status).json({ success: false, message: cleanMessage });
   }
@@ -284,7 +294,7 @@ export const syncAllPlatforms = async (req, res) => {
     }
 
   } catch (error) {
-    const status = error.statusCode || 500;
+    const status = resolveSyncErrorStatus(error);
     const cleanMessage = status === 500 ? 'Platform synchronization failed' : error.message;
     return res.status(status).json({ success: false, message: cleanMessage });
   }

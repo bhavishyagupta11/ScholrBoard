@@ -16,7 +16,6 @@
  *   - QA_SEED_PASSWORD                 (or role-specific *_PASSWORD overrides)
  */
 import path from 'node:path';
-import fs from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 
 const PROD_HOSTS = new Set([
@@ -108,6 +107,85 @@ async function buildSamplePdfBytes() {
   }
   body += `trailer<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF\n`;
   return Buffer.from(body, 'utf8');
+}
+
+export function extractResetToken(rawInput) {
+  const value = String(rawInput || '').trim();
+  if (!value) return '';
+  try {
+    const parsed = new URL(value);
+    return parsed.searchParams.get('token')?.trim() || '';
+  } catch {
+    return value;
+  }
+}
+
+async function promptHiddenLine(questionText) {
+  if (!process.stdin.isTTY) return '';
+  process.stdout.write(questionText);
+  return await new Promise((resolve) => {
+    const stdin = process.stdin;
+    const wasRaw = Boolean(stdin.isRaw);
+    let value = '';
+    stdin.setRawMode?.(true);
+    stdin.resume();
+    stdin.setEncoding('utf8');
+    const onData = (ch) => {
+      if (ch === '\r' || ch === '\n' || ch === '\u0004') {
+        stdin.setRawMode?.(wasRaw);
+        stdin.pause();
+        stdin.removeListener('data', onData);
+        process.stdout.write('\n');
+        resolve(value.trim());
+      } else if (ch === '\u0003') {
+        stdin.setRawMode?.(wasRaw);
+        process.stdout.write('\n');
+        process.exit(130);
+      } else if (ch === '\u007f' || ch === '\b') {
+        value = value.slice(0, -1);
+      } else {
+        value += ch;
+      }
+    };
+    stdin.on('data', onData);
+  });
+}
+
+async function resolveFrontendIpv4(hostname) {
+  const res = await fetch(`https://dns.google/resolve?name=${encodeURIComponent(hostname)}&type=A`, {
+    signal: AbortSignal.timeout(10_000),
+  });
+  const json = await res.json();
+  const aRecord = (json.Answer || []).find((a) => a.type === 1 && a.data);
+  return aRecord?.data || null;
+}
+
+async function openStagingUiSession(chromium, frontendUrl, apiBase, runUiFlow) {
+  const explicitRules = process.env.PW_HOST_RESOLVER_RULES;
+  const attempts = [explicitRules ? [`--host-resolver-rules=${explicitRules}`] : []];
+  let lastErr;
+  for (let i = 0; i < 2; i += 1) {
+    const args = attempts[i];
+    if (!args) break;
+    const browser = await chromium.launch({ headless: true, args });
+    try {
+      return await runUiFlow(browser);
+    } catch (err) {
+      lastErr = err;
+      if (i === 0 && !explicitRules && String(err.message || '').includes('ERR_CONNECTION_RESET')) {
+        const host = new URL(frontendUrl).hostname;
+        const ipv4 = await resolveFrontendIpv4(host).catch(() => null);
+        if (ipv4) {
+          attempts.push([`--host-resolver-rules=MAP ${host} ${ipv4}`]);
+          continue;
+        }
+      }
+      throw err;
+    } finally {
+      await browser.close();
+    }
+  }
+  throw lastErr;
 }
 
 export async function runAcceptance() {
@@ -315,23 +393,16 @@ export async function runAcceptance() {
   // 7. Browser UI check on Admin & Faculty portals
   const pwUrl = pathToFileURL(path.resolve(process.cwd(), 'testing/node_modules/playwright/index.mjs')).href;
   const { chromium } = await import(pwUrl);
-  const launchArgs = process.env.PW_HOST_RESOLVER_RULES
-    ? [`--host-resolver-rules=${process.env.PW_HOST_RESOLVER_RULES}`]
-    : [];
-  const browser = await chromium.launch({
-    headless: true,
-    args: launchArgs,
-  });
-  const uiErrors = [];
-  let sawStagingApi = false;
-  let sawProdApi = false;
-  try {
+  const { sawStagingApi, sawProdApi, uiErrors } = await openStagingUiSession(chromium, frontendUrl, apiBase, async (browser) => {
+    const errors = [];
+    let sawStg = false;
+    let sawPrd = false;
     const context = await browser.newContext();
     const page = await context.newPage();
-    page.on('pageerror', (e) => uiErrors.push(e.message));
+    page.on('pageerror', (e) => errors.push(e.message));
     page.on('request', (req) => {
-      if (req.url().startsWith(apiBase)) sawStagingApi = true;
-      if (req.url().includes('scholrboard.onrender.com')) sawProdApi = true;
+      if (req.url().startsWith(apiBase)) sawStg = true;
+      if (req.url().includes('scholrboard.onrender.com')) sawPrd = true;
     });
 
     await page.goto(`${frontendUrl}/login/faculty`, { waitUntil: 'networkidle' });
@@ -348,20 +419,54 @@ export async function runAcceptance() {
     await page.getByRole('button', { name: 'Sign in' }).click();
     await page.waitForURL((u) => u.pathname.startsWith('/admin'), { timeout: 25_000 });
     await page.goto(`${frontendUrl}/admin/support`, { waitUntil: 'networkidle' });
-  } finally {
-    await browser.close();
-  }
+    return { sawStagingApi: sawStg, sawProdApi: sawPrd, uiErrors: errors };
+  });
   assert(sawStagingApi && !sawProdApi && uiErrors.length === 0, `UI portal check failed (staging=${sawStagingApi}, prod=${sawProdApi}, errors=${uiErrors.length})`);
   report.checks.facultyAdminPortalUi = 'PASS';
 
-  // 8. Optional allowlisted student password-reset email dispatch trigger
-  if (process.argv.includes('--trigger-reset')) {
+  // 8. Allowlisted student password-reset delivery & optional browser reset-link consumption
+  const triggerReset = process.argv.includes('--trigger-reset') || process.argv.includes('--interactive-reset');
+  if (triggerReset) {
     const fpRes = await apiCall(apiBase, '/auth/forgot-password', {
       method: 'POST',
       body: { email: studentEmail, portalRole: 'student' },
     });
     assert(fpRes.status === 200, `Allowlisted student forgot-password returned ${fpRes.status}`);
-    report.checks.allowlistedForgotPasswordTrigger = 'PASS (verify Resend delivery ID in Render logs)';
+    report.checks.allowlistedForgotPasswordTrigger = 'PASS';
+  }
+
+  let resetInput = (process.env.QA_RESET_LINK_OR_TOKEN || '').trim();
+  if (!resetInput && process.argv.includes('--interactive-reset')) {
+    resetInput = await promptHiddenLine('\nStaging password-reset email sent. Paste the reset URL or token from your inbox (hidden, Enter to skip): ');
+  }
+  const resetToken = extractResetToken(resetInput);
+  if (resetToken) {
+    const rotatedPassword = `QaReset#${ts}x!`;
+    await openStagingUiSession(chromium, frontendUrl, apiBase, async (browser) => {
+      const page = await browser.newPage();
+      await page.goto(`${frontendUrl}/reset-password?token=${encodeURIComponent(resetToken)}`, { waitUntil: 'networkidle' });
+      await page.locator('#new-password').fill(rotatedPassword);
+      await page.locator('#confirm-new-password').fill(rotatedPassword);
+      const resetRespPromise = page.waitForResponse((r) => r.url().endsWith('/api/auth/reset-password') && r.request().method() === 'POST', { timeout: 30_000 });
+      await page.getByRole('button', { name: 'Reset Password' }).click();
+      const resetResp = await resetRespPromise;
+      assert(resetResp.status() === 200, `Browser /reset-password API returned ${resetResp.status()}`);
+      await page.getByText('Password reset successful').waitFor({ state: 'visible', timeout: 15_000 });
+    });
+
+    const oldLogin = await apiCall(apiBase, '/auth/login', { method: 'POST', body: { email: studentEmail, password: studentPass, portalRole: 'student' } });
+    assert(oldLogin.status === 401, `Expected old password rejected with 401 after reset, got ${oldLogin.status}`);
+
+    const newLogin = await loginRole(apiBase, studentEmail, rotatedPassword, 'student');
+    assert(Boolean(newLogin.token), 'Expected new rotated password login to succeed');
+
+    const reuseRes = await apiCall(apiBase, '/auth/reset-password', { method: 'POST', body: { token: resetToken, password: `Another#${ts}!` } });
+    assert(reuseRes.status === 400, `Expected consumed reset token reuse rejected with 400, got ${reuseRes.status}`);
+
+    report.checks.passwordRecoveryConsumption = 'PASS';
+    report.note = 'Student QA password rotated via reset-link verification; update SCHOLR_QA_STUDENT_PASSWORD or re-seed if preserving original password.';
+  } else if (triggerReset) {
+    report.checks.passwordRecoveryConsumption = 'PENDING_INBOX_TOKEN';
   }
 
   console.log(JSON.stringify(report, null, 2));
