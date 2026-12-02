@@ -120,6 +120,23 @@ export function extractResetToken(rawInput) {
   }
 }
 
+export function assertMatchingItemEligible(entry, context = 'Matching item') {
+  assert(Boolean(entry), `${context}: matching entry missing from response`);
+  if (entry.isEligible !== true || entry.ineligibilityReason != null) {
+    throw new Error(
+      `${context}: expected isEligible===true and no ineligibilityReason, got `
+      + `isEligible=${JSON.stringify(entry.isEligible)}, `
+      + `eligibilityCode=${JSON.stringify(entry.eligibilityCode || null)}, `
+      + `pendingVerificationFields=${JSON.stringify(entry.pendingVerificationFields || [])}, `
+      + `ineligibilityReason=${JSON.stringify(entry.ineligibilityReason || null)}`
+    );
+  }
+}
+
+export function assertScholarshipMatchEligible(entry, context = '3.6/4.0 student vs 3.4/4.0 threshold') {
+  assertMatchingItemEligible(entry, context);
+}
+
 async function promptHiddenLine(questionText) {
   if (!process.stdin.isTTY) return '';
   process.stdout.write(questionText);
@@ -127,24 +144,36 @@ async function promptHiddenLine(questionText) {
     const stdin = process.stdin;
     const wasRaw = Boolean(stdin.isRaw);
     let value = '';
+    let settled = false;
     stdin.setRawMode?.(true);
     stdin.resume();
     stdin.setEncoding('utf8');
-    const onData = (ch) => {
-      if (ch === '\r' || ch === '\n' || ch === '\u0004') {
-        stdin.setRawMode?.(wasRaw);
-        stdin.pause();
-        stdin.removeListener('data', onData);
-        process.stdout.write('\n');
-        resolve(value.trim());
-      } else if (ch === '\u0003') {
-        stdin.setRawMode?.(wasRaw);
-        process.stdout.write('\n');
-        process.exit(130);
-      } else if (ch === '\u007f' || ch === '\b') {
-        value = value.slice(0, -1);
-      } else {
-        value += ch;
+    const cleanup = () => {
+      stdin.setRawMode?.(wasRaw);
+      stdin.pause();
+      stdin.removeListener('data', onData);
+    };
+    const onData = (chunk) => {
+      for (const ch of String(chunk)) {
+        if (settled) return;
+        if (ch === '\r' || ch === '\n' || ch === '\u0004') {
+          settled = true;
+          cleanup();
+          process.stdout.write('\n');
+          resolve(value.trim());
+          return;
+        }
+        if (ch === '\u0003') {
+          settled = true;
+          cleanup();
+          process.stdout.write('\n');
+          process.exit(130);
+        }
+        if (ch === '\u007f' || ch === '\b') {
+          value = value.slice(0, -1);
+        } else {
+          value += ch;
+        }
       }
     };
     stdin.on('data', onData);
@@ -235,6 +264,22 @@ export async function runAcceptance() {
     const upRes = await apiCall(apiBase, '/upload/resume', { method: 'POST', token: student.token, body: form });
     assert(upRes.status === 201 && upRes.json?.fileUrl, `Resume upload failed (${upRes.status})`);
     resumeUrl = upRes.json.fileUrl;
+  }
+
+  const preProfileRes = await apiCall(apiBase, '/profile/me', { token: student.token });
+  assert(preProfileRes.status === 200, `Pre-check student profile fetch failed (${preProfileRes.status})`);
+  const preProfile = preProfileRes.json?.profile || {};
+  if (preProfile.gpaScale && preProfile.gpaScale !== 10) {
+    const resetScaleRes = await apiCall(apiBase, `/profile/${student.user._id}/gpa-scale`, {
+      method: 'PUT',
+      token: admin.token,
+      body: { gpaScale: 10, reason: 'Reset staging QA scale to 10.0 before run' },
+    });
+    assert(resetScaleRes.status === 200, `Pre-run admin gpaScale=10 reset failed (${resetScaleRes.status})`);
+  }
+  if (preProfile.gpa === 8.8 && (preProfile.gpaScale ?? 10) === 10 && preProfile.academicVerification?.gpa?.status === 'verified') {
+    const nudgeRes = await apiCall(apiBase, '/profile/me', { method: 'PUT', token: student.token, body: { gpa: 8.7 } });
+    assert(nudgeRes.status === 200, `Pre-run academic verification nudge failed (${nudgeRes.status})`);
   }
 
   const acadPayload = { gpa: 8.8, gpaScale: 10, graduationYear: 2027, attendanceOverall: 92 };
@@ -328,20 +373,56 @@ export async function runAcceptance() {
   assert(advisorVerify.status === 200, `Assigned advisor academic verification failed (${advisorVerify.status})`);
 
   // Verified student now succeeds on placement and GPA scholarship
+  const matchOpp10 = await apiCall(apiBase, '/opportunities/matching', { token: student.token });
+  const matchedOpp10 = matchOpp10.json?.opportunities?.find((o) => String(o._id) === String(oppId));
+  assertMatchingItemEligible(matchedOpp10, '8.8/10.0 verified student vs 7.5/10.0 placement threshold');
   const verifiedApplyOpp = await apiCall(apiBase, `/applications/opportunity/${oppId}/apply`, { method: 'POST', token: student.token, body: { resumeUrl } });
   assert(verifiedApplyOpp.status === 201, `Verified placement apply failed (${verifiedApplyOpp.status})`);
   const verifiedApplySch = await apiCall(apiBase, `/scholarships/${schGpaId}/apply`, { method: 'POST', token: student.token, body: { annualIncome: 100000 } });
   assert(verifiedApplySch.status === 201, `Verified GPA scholarship apply failed (${verifiedApplySch.status})`);
 
-  // Admin GPA scale switch (10 -> 4) & threshold equivalence check, then restore cleanly to 10
+  // Admin GPA scale switch (10 -> 4) & threshold equivalence check, plus dedicated 4.0-scale scholarship application
   assert((await apiCall(apiBase, '/profile/me', { method: 'PUT', token: student.token, body: { gpa: 3.6 } })).status === 200, 'Lower GPA pre-scale check failed');
   const scale4 = await apiCall(apiBase, `/profile/${student.user._id}/gpa-scale`, { method: 'PUT', token: admin.token, body: { gpaScale: 4, reason: 'Staging QA 4.0 scale check' } });
   assert(scale4.status === 200, `Admin gpaScale=4 update failed (${scale4.status})`);
+  const unverifiedMatch4 = await apiCall(apiBase, '/scholarships/matching', { token: student.token });
+  const unverifiedEntry4 = unverifiedMatch4.json?.scholarships?.find((s) => String(s._id) === String(schGpaId));
+  assert(unverifiedEntry4?.isEligible === false && unverifiedEntry4?.eligibilityCode === 'VERIFICATION_REQUIRED', 'Expected 4.0 scale switch to require advisor re-verification');
+
   const verifyScale4 = await apiCall(apiBase, `/profile/${student.user._id}/academic-verification`, { method: 'PUT', token: advisor.token, body: { values: { gpa: 3.6, gpaScale: 4 } } });
   assert(verifyScale4.status === 200, `Re-verify 4.0 scale failed (${verifyScale4.status})`);
   const match4 = await apiCall(apiBase, '/scholarships/matching', { token: student.token });
   const matchedEntry = match4.json?.scholarships?.find((s) => String(s._id) === String(schGpaId));
-  assert(matchedEntry?.eligible === true, 'Expected 3.6/4.0 student to qualify for 3.4/4.0 threshold');
+  assertScholarshipMatchEligible(matchedEntry);
+
+  const sch4Create = await apiCall(apiBase, '/scholarships', {
+    method: 'POST',
+    token: admin.token,
+    body: {
+      title: `QA 4.0 Scale Scholarship ${ts}`,
+      provider: 'QA Foundation',
+      amount: 15000,
+      description: 'Staging QA 4.0 GPA scale application check',
+      deadline: new Date(Date.now() + 7 * 86400_000).toISOString(),
+      eligibility: {
+        minCGPA: 3.4,
+        gpaScale: 4,
+        eligibleDepartments: ['CSE'],
+      },
+    },
+  });
+  assert(sch4Create.status === 201, `Create 4.0-scale scholarship failed (${sch4Create.status})`);
+  const schScale4Id = sch4Create.json?.scholarship?._id;
+  assert(Boolean(schScale4Id), 'Missing created 4.0-scale scholarship id');
+  assert((await apiCall(apiBase, `/scholarships/${schScale4Id}/publish`, { method: 'PUT', token: admin.token })).status === 200, 'Publish 4.0-scale scholarship failed');
+  const applyScale4 = await apiCall(apiBase, `/scholarships/${schScale4Id}/apply`, { method: 'POST', token: student.token, body: { annualIncome: 100000 } });
+  assert(applyScale4.status === 201, `4.0-scale scholarship apply failed (${applyScale4.status})`);
+  const snap4 = applyScale4.json?.application?.eligibilitySnapshot;
+  assert(snap4?.gpaScale === 4 && snap4?.cgpa === 3.6, `Expected 4.0-scale snapshot (3.6/4), got ${JSON.stringify(snap4)}`);
+
+  for (const closePath of [`/opportunities/${oppId}/close`, `/scholarships/${schGpaId}/close`, `/scholarships/${schScale4Id}/close`]) {
+    assert((await apiCall(apiBase, closePath, { method: 'PUT', token: admin.token })).status === 200, `Close temporary QA item failed: ${closePath}`);
+  }
 
   assert((await apiCall(apiBase, `/profile/${student.user._id}/gpa-scale`, { method: 'PUT', token: admin.token, body: { gpaScale: 10, reason: 'Restore staging QA 10.0 scale' } })).status === 200);
   assert((await apiCall(apiBase, '/profile/me', { method: 'PUT', token: student.token, body: acadPayload })).status === 200);

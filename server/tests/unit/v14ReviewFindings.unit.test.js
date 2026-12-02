@@ -21,7 +21,12 @@ import { getScholarshipApplications } from '../../controllers/scholarshipControl
 import { academicEligibility } from '../../services/academicPolicy.js';
 import { evaluatePlacementEligibility, evaluateScholarshipEligibility } from '../../services/eligibilityService.js';
 import { validateGeminiModels, logEnvPresence, validateStagingEmailAllowlist } from '../../config/env.js';
-import { validateStagingTargets, extractResetToken } from '../../../testing/scripts/verify-staging-acceptance.mjs';
+import {
+  validateStagingTargets,
+  extractResetToken,
+  assertScholarshipMatchEligible,
+  assertMatchingItemEligible,
+} from '../../../testing/scripts/verify-staging-acceptance.mjs';
 import { resolveSyncErrorStatus } from '../../controllers/developerSyncController.js';
 import { fetchGithubMetrics } from '../../services/providers/githubProvider.js';
 import { fetchLeetcodeMetrics } from '../../services/providers/leetcodeProvider.js';
@@ -982,6 +987,67 @@ describe('V14 Code-Review Findings A–H Verification', () => {
     );
     assert.equal(extractResetToken('https://scholr-board-staging.vercel.app/reset-password?token=abc123token'), 'abc123token');
     assert.equal(extractResetToken('rawtoken99'), 'rawtoken99');
+  });
+
+  it('Staging acceptance matcher helper checks controller isEligible field instead of eligible and rejects unverified states', () => {
+    const verifiedBy = new mongoose.Types.ObjectId();
+    const verifiedAt = new Date();
+    const user = { department: 'CSE' };
+    const schScaled = {
+      eligibility: {
+        minCGPA: 8.5,
+        gpaScale: 10,
+        gpaThresholds: [{ scale: 4, minimum: 3.4 }],
+        eligibleDepartments: ['CSE'],
+        minAchievementPoints: 0,
+      },
+    };
+    const verifiedProfile = {
+      gpa: 3.6,
+      gpaScale: 4,
+      achievementPoints: 0,
+      academicVerification: {
+        gpa: { value: 3.6, verifiedBy, verifiedAt },
+        gpaScale: { value: 4, verifiedBy, verifiedAt },
+      },
+    };
+
+    const verifiedEval = evaluateScholarshipEligibility(user, verifiedProfile, schScaled);
+    const verifiedControllerShape = {
+      _id: 'sch-scaled',
+      isEligible: verifiedEval.eligible,
+      ineligibilityReason: verifiedEval.reason,
+      eligibilityCode: verifiedEval.code,
+      pendingVerificationFields: verifiedEval.pendingVerificationFields,
+    };
+    assert.doesNotThrow(() => assertScholarshipMatchEligible(verifiedControllerShape));
+    assert.doesNotThrow(() => assertMatchingItemEligible({ _id: 'opp-10', isEligible: true, ineligibilityReason: null }));
+
+    // Regression guard: legacy wrong property `eligible: true` without `isEligible` must fail loudly
+    assert.throws(
+      () => assertScholarshipMatchEligible({ _id: 'sch-scaled', eligible: true }),
+      /expected isEligible===true/
+    );
+
+    // Unverified alternate-scale profile (for example immediately after 10 -> 4 scale change) must fail clearly
+    const unverifiedEval = evaluateScholarshipEligibility(
+      user,
+      { gpa: 3.6, gpaScale: 4, achievementPoints: 0 },
+      schScaled
+    );
+    const unverifiedShape = {
+      _id: 'sch-scaled',
+      isEligible: unverifiedEval.eligible,
+      ineligibilityReason: unverifiedEval.reason,
+      eligibilityCode: unverifiedEval.code,
+      pendingVerificationFields: unverifiedEval.pendingVerificationFields,
+    };
+    assert.equal(unverifiedShape.isEligible, false);
+    assert.equal(unverifiedShape.eligibilityCode, 'VERIFICATION_REQUIRED');
+    assert.throws(
+      () => assertScholarshipMatchEligible(unverifiedShape),
+      /VERIFICATION_REQUIRED/
+    );
   });
 
   it('Coding sync error classification maps GitHub 403 rate limits and LeetCode 429 rate limits cleanly instead of 500', async () => {
