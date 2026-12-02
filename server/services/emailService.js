@@ -13,6 +13,11 @@
  *   ADMIN_CONTACT_EMAIL — recipient for contact form notifications (default: pathbullish@gmail.com)
  */
 import { Resend } from 'resend';
+import {
+  extractEmailAddress,
+  inspectEmailAllowlist,
+  isStagingEnvironment,
+} from '../utils/emailAllowlist.js';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -29,33 +34,31 @@ const maskString = (str) => {
   return `${str.substring(0, 2)}${'*'.repeat(Math.max(4, str.length - 2))}`;
 };
 
-const extractEmailAddress = (recipient) => {
-  const raw = String(recipient || '').trim();
-  const bracketMatch = raw.match(/<([^<>]+)>/);
-  return (bracketMatch ? bracketMatch[1] : raw).trim().toLowerCase();
-};
-
 export const getAllowedEmailRecipients = () => {
-  const raw = process.env.EMAIL_ALLOWED_RECIPIENTS;
-  if (typeof raw !== 'string' || !raw.trim()) return null;
-  const entries = raw
-    .split(/[\s,;]+/)
-    .map((entry) => extractEmailAddress(entry))
-    .filter(Boolean);
-  return entries.length > 0 ? new Set(entries) : null;
+  const inspection = inspectEmailAllowlist();
+  return inspection.valid ? inspection.recipients : null;
 };
 
 export const filterAllowedEmailRecipients = (recipients) => {
   const list = (Array.isArray(recipients) ? recipients : [recipients]).filter(Boolean).map(String);
-  const allowedSet = getAllowedEmailRecipients();
-  if (!allowedSet) {
+  const inspection = inspectEmailAllowlist();
+
+  if (!inspection.valid) {
+    if (isStagingEnvironment() || inspection.status === 'malformed') {
+      return {
+        allowed: [],
+        blocked: list,
+        blockedReason: `EMAIL_ALLOWLIST_${inspection.status.toUpperCase()}`,
+      };
+    }
     return { allowed: list, blocked: [] };
   }
+
   const allowed = [];
   const blocked = [];
   for (const recipient of list) {
     const normalized = extractEmailAddress(recipient);
-    if (normalized && allowedSet.has(normalized)) {
+    if (normalized && inspection.recipients.has(normalized)) {
       allowed.push(recipient);
     } else {
       blocked.push(recipient);
@@ -92,7 +95,14 @@ export const isEmailConfigured = () => {
  * @returns {Promise<{ delivered: boolean, messageId?: string, error?: string }>}
  */
 export const sendEmail = async (options) => {
-  const { allowed: toList, blocked: blockedList } = filterAllowedEmailRecipients(options.to);
+  const { allowed: toList, blocked: blockedList, blockedReason } = filterAllowedEmailRecipients(options.to);
+  if (blockedReason) {
+    console.warn(
+      '[EmailService] Blocked outbound email (%s); provider call aborted.',
+      blockedReason
+    );
+    return { delivered: false, blocked: true, error: blockedReason };
+  }
   if (blockedList.length > 0) {
     console.warn(
       '[EmailService] Blocked %d outbound recipient(s) outside EMAIL_ALLOWED_RECIPIENTS allowlist.',
@@ -285,12 +295,14 @@ export const sendPasswordResetEmail = async ({ to, name, resetUrl, expiresInMinu
   try {
     console.log('[PASSWORD RESET] Email send attempt started');
 
-    if (to) {
-      const { allowed: allowedTo, blocked: blockedTo } = filterAllowedEmailRecipients(to);
-      if (blockedTo.length > 0 || allowedTo.length === 0) {
-        console.warn('[PASSWORD RESET] Blocked password reset email outside EMAIL_ALLOWED_RECIPIENTS allowlist');
-        return { success: false, blocked: true, error: 'RECIPIENT_NOT_ALLOWLISTED' };
-      }
+    const { allowed: allowedTo, blocked: blockedTo, blockedReason } = filterAllowedEmailRecipients(to || []);
+    if (blockedReason) {
+      console.warn(`[PASSWORD RESET] Blocked password reset email (${blockedReason})`);
+      return { success: false, blocked: true, error: blockedReason };
+    }
+    if (to && (blockedTo.length > 0 || allowedTo.length === 0)) {
+      console.warn('[PASSWORD RESET] Blocked password reset email outside EMAIL_ALLOWED_RECIPIENTS allowlist');
+      return { success: false, blocked: true, error: 'RECIPIENT_NOT_ALLOWLISTED' };
     }
 
     const client = resendClient || getResendClient();
@@ -338,7 +350,7 @@ export const sendPasswordResetEmail = async ({ to, name, resetUrl, expiresInMinu
 
     const response = await client.emails.send({
       from,
-      to: [to],
+      to: allowedTo.length > 0 ? [allowedTo[0]] : [to],
       subject: 'Password Reset Request - ScholrBoard',
       html,
       text,

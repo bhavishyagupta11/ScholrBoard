@@ -20,7 +20,7 @@ import { verifyAcademics } from '../../controllers/profileController.js';
 import { getScholarshipApplications } from '../../controllers/scholarshipController.js';
 import { academicEligibility } from '../../services/academicPolicy.js';
 import { evaluatePlacementEligibility, evaluateScholarshipEligibility } from '../../services/eligibilityService.js';
-import { validateGeminiModels, logEnvPresence } from '../../config/env.js';
+import { validateGeminiModels, logEnvPresence, validateStagingEmailAllowlist } from '../../config/env.js';
 import { DEFAULT_GEMINI_FALLBACK_MODELS } from '../../config/geminiModels.js';
 import { processDeletion, processDueDeletions } from '../../services/documentDeletion.js';
 import { setGeminiClientFactoryForTest, extractCertificate, sendChatMessage } from '../../controllers/aiController.js';
@@ -762,8 +762,14 @@ describe('V14 Code-Review Findings A–H Verification', () => {
       assert.equal(summary.ACADEMIC_VERIFICATION_ENFORCEMENT, 'enforced');
       assert.equal(summary.DOCUMENT_ERASURE_ENABLED, 'paused');
 
+      process.env.EMAIL_ALLOWED_RECIPIENTS = '   ,,,  ';
+      assert.equal(logEnvPresence().EMAIL_ALLOWED_RECIPIENTS, 'EMPTY');
+
+      process.env.EMAIL_ALLOWED_RECIPIENTS = 'qa.one@example.edu, not-an-email';
+      assert.equal(logEnvPresence().EMAIL_ALLOWED_RECIPIENTS, 'MALFORMED');
+
       const serialized = logs.join('\n');
-      assert.doesNotMatch(serialized, /qa\.one@example\.edu|qa\.two@example\.edu|admin\.secret@example\.edu|super-secret-jwt-value|secretpass/);
+      assert.doesNotMatch(serialized, /qa\.one@example\.edu|qa\.two@example\.edu|admin\.secret@example\.edu|super-secret-jwt-value|secretpass|not-an-email/);
 
       delete process.env.CLOUDINARY_FOLDER_PREFIX;
       delete process.env.EMAIL_ALLOWED_RECIPIENTS;
@@ -779,6 +785,157 @@ describe('V14 Code-Review Findings A–H Verification', () => {
       assert.equal(fallbackSummary.DOCUMENT_ERASURE_ENABLED, 'true');
     } finally {
       console.log = origLog;
+      for (const [k, v] of Object.entries(snapshot)) {
+        if (v !== undefined) process.env[k] = v;
+        else delete process.env[k];
+      }
+    }
+  });
+
+  it('Staging fail-closed email allowlist: blocks missing, empty, and malformed allowlists at runtime and startup while preserving production', async () => {
+    const keys = [
+      'APP_ENV',
+      'DEPLOY_ENV',
+      'ENVIRONMENT',
+      'EMAIL_ALLOWLIST_REQUIRED',
+      'CLOUDINARY_FOLDER_PREFIX',
+      'MONGODB_URI',
+      'RENDER_SERVICE_NAME',
+      'RENDER_EXTERNAL_HOSTNAME',
+      'RENDER_EXTERNAL_URL',
+      'CLIENT_ORIGIN',
+      'EMAIL_ALLOWED_RECIPIENTS',
+    ];
+    const snapshot = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+    const providerCalls = [];
+    const countingResend = {
+      emails: {
+        send: async (payload) => {
+          providerCalls.push(payload);
+          return { data: { id: 'msg_should_not_send' } };
+        },
+      },
+    };
+
+    try {
+      // Simulate staging detected via folder prefix / DB name
+      process.env.CLOUDINARY_FOLDER_PREFIX = 'scholrmind-staging';
+      process.env.MONGODB_URI = 'mongodb+srv://user:pass@cluster0.example.net/scholrboard_staging';
+
+      for (const [label, value, expectedError] of [
+        ['missing', undefined, 'EMAIL_ALLOWLIST_MISSING'],
+        ['empty spaces', '   ', 'EMAIL_ALLOWLIST_EMPTY'],
+        ['empty delimiters', ' , ; ', 'EMAIL_ALLOWLIST_EMPTY'],
+        ['malformed bare string', 'not-an-email', 'EMAIL_ALLOWLIST_MALFORMED'],
+        ['malformed wildcard', '*@example.edu', 'EMAIL_ALLOWLIST_MALFORMED'],
+        ['malformed partial invalid', 'qa.valid@example.edu, invalid-entry', 'EMAIL_ALLOWLIST_MALFORMED'],
+        ['malformed bracket syntax', 'QA@bad <qa@example.edu>', 'EMAIL_ALLOWLIST_MALFORMED'],
+      ]) {
+        if (value === undefined) delete process.env.EMAIL_ALLOWED_RECIPIENTS;
+        else process.env.EMAIL_ALLOWED_RECIPIENTS = value;
+
+        assert.throws(
+          () => validateStagingEmailAllowlist(),
+          /Staging environment requires a valid non-empty EMAIL_ALLOWED_RECIPIENTS allowlist/,
+          `startup validation must reject ${label}`
+        );
+
+        const filtered = filterAllowedEmailRecipients('qa.valid@example.edu');
+        assert.deepEqual(filtered.allowed, []);
+        assert.deepEqual(filtered.blocked, ['qa.valid@example.edu']);
+        assert.equal(filtered.blockedReason, expectedError);
+
+        const mailRes = await sendEmail({
+          to: 'qa.valid@example.edu',
+          subject: `Fail closed ${label}`,
+          html: '<p>Test</p>',
+          resendClient: countingResend,
+        });
+        assert.equal(mailRes.delivered, false);
+        assert.equal(mailRes.blocked, true);
+        assert.equal(mailRes.error, expectedError);
+
+        const resetRes = await sendPasswordResetEmail({
+          to: 'qa.valid@example.edu',
+          name: 'QA',
+          resetUrl: 'https://staging.example.com/reset',
+          resendClient: countingResend,
+        });
+        assert.equal(resetRes.success, false);
+        assert.equal(resetRes.blocked, true);
+        assert.equal(resetRes.error, expectedError);
+      }
+      assert.equal(providerCalls.length, 0);
+
+      // Subprocess startup fail-closed test with NODE_ENV=production under staging config
+      const envFileUrl = new URL('../../config/env.js', import.meta.url).href;
+      const baseProdSubprocessEnv = {
+        ...process.env,
+        NODE_ENV: 'production',
+        PORT: '10000',
+        JWT_SECRET: 'test-jwt-secret-value',
+        CLOUDINARY_CLOUD_NAME: 'demo-cloud',
+        CLOUDINARY_API_KEY: '123456789',
+        CLOUDINARY_API_SECRET: 'secret123456',
+        CLIENT_ORIGIN: 'https://scholr-board-staging.vercel.app',
+        CLOUDINARY_FOLDER_PREFIX: 'scholrmind-staging',
+        MONGODB_URI: 'mongodb://127.0.0.1:27017/scholrboard_staging',
+      };
+      delete baseProdSubprocessEnv.EMAIL_ALLOWED_RECIPIENTS;
+
+      for (const badAllowlist of [undefined, '   ', 'bad_email']) {
+        const subEnv = { ...baseProdSubprocessEnv };
+        if (badAllowlist === undefined) delete subEnv.EMAIL_ALLOWED_RECIPIENTS;
+        else subEnv.EMAIL_ALLOWED_RECIPIENTS = badAllowlist;
+
+        assert.throws(
+          () => execFileSync(process.execPath, ['--input-type=module', '-e', `import ${JSON.stringify(envFileUrl)};`], {
+            env: subEnv,
+            stdio: 'pipe',
+          }),
+          /Staging environment requires a valid non-empty EMAIL_ALLOWED_RECIPIENTS allowlist/
+        );
+      }
+
+      // Production behavior preserved when staging signals and allowlist are absent
+      delete process.env.CLOUDINARY_FOLDER_PREFIX;
+      delete process.env.EMAIL_ALLOWED_RECIPIENTS;
+      process.env.MONGODB_URI = 'mongodb://127.0.0.1:27017/test';
+      const prodSubprocessEnv = {
+        ...baseProdSubprocessEnv,
+        CLIENT_ORIGIN: 'https://scholr-board-luru.vercel.app',
+        MONGODB_URI: 'mongodb://127.0.0.1:27017/test',
+      };
+      delete prodSubprocessEnv.CLOUDINARY_FOLDER_PREFIX;
+      delete prodSubprocessEnv.EMAIL_ALLOWED_RECIPIENTS;
+
+      execFileSync(process.execPath, ['--input-type=module', '-e', `import ${JSON.stringify(envFileUrl)};`], {
+        env: prodSubprocessEnv,
+        stdio: 'pipe',
+      });
+
+      const prodMailRes = await sendEmail({
+        to: 'regular.student@example.com',
+        subject: 'Production open path',
+        html: '<p>OK</p>',
+        resendClient: countingResend,
+      });
+      assert.equal(prodMailRes.delivered, true);
+      assert.equal(providerCalls.length, 1);
+
+      // Even outside staging, explicitly malformed allowlist fails closed rather than failing open
+      process.env.EMAIL_ALLOWED_RECIPIENTS = 'malformed_entry';
+      const malformedProdRes = await sendEmail({
+        to: 'regular.student@example.com',
+        subject: 'Malformed non-staging block',
+        html: '<p>Blocked</p>',
+        resendClient: countingResend,
+      });
+      assert.equal(malformedProdRes.delivered, false);
+      assert.equal(malformedProdRes.blocked, true);
+      assert.equal(malformedProdRes.error, 'EMAIL_ALLOWLIST_MALFORMED');
+      assert.equal(providerCalls.length, 1);
+    } finally {
       for (const [k, v] of Object.entries(snapshot)) {
         if (v !== undefined) process.env[k] = v;
         else delete process.env[k];

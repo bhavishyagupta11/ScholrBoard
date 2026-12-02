@@ -24,6 +24,7 @@ import User from '../models/User.js';
 import Profile from '../models/Profile.js';
 import Track from '../models/Track.js';
 import { TEST_EMAIL_REGEX } from '../utils/testFilters.js';
+import { extractMongoDatabaseName } from '../utils/mongoUri.js';
 
 const REQUIRED_DB_NAME = 'scholrboard_staging';
 
@@ -65,18 +66,6 @@ const TRACKS = [
     enableProjects: true,
   },
 ];
-
-export function extractMongoDatabaseName(uri) {
-  if (typeof uri !== 'string' || !uri.trim()) return '';
-  try {
-    const parsed = new URL(uri.trim());
-    return parsed.pathname.replace(/^\/+|\/+$/g, '');
-  } catch {
-    const cleaned = uri.trim().split('?')[0];
-    const lastSlash = cleaned.lastIndexOf('/');
-    return lastSlash >= 0 ? cleaned.slice(lastSlash + 1) : '';
-  }
-}
 
 async function upsertQaUser({ email, password, name, role, facultyLevel, facultyId, studentId, department, semester, trackId, advisorId }) {
   if (TEST_EMAIL_REGEX.test(email)) {

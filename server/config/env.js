@@ -5,12 +5,17 @@ import {
   DEFAULT_GEMINI_FALLBACK_MODELS,
 } from './geminiModels.js';
 import { getCloudinaryFolderRoot } from '../utils/cloudinaryFolder.js';
+import {
+  inspectEmailAllowlist,
+  validateStagingEmailAllowlist,
+} from '../utils/emailAllowlist.js';
 
 export {
   DEPRECATED_GEMINI_MODELS,
   DEFAULT_GEMINI_PRIMARY_MODEL,
   DEFAULT_GEMINI_FALLBACK_MODELS,
   getCloudinaryFolderRoot,
+  validateStagingEmailAllowlist,
 };
 
 dotenv.config({ path: new URL('../.env', import.meta.url) });
@@ -167,11 +172,14 @@ export function logEnvPresence() {
     } else if (k === 'CLOUDINARY_FOLDER_PREFIX') {
       summary[k] = getCloudinaryFolderRoot();
     } else if (k === 'EMAIL_ALLOWED_RECIPIENTS') {
-      const count = (process.env.EMAIL_ALLOWED_RECIPIENTS || '')
-        .split(/[\s,;]+/)
-        .map((entry) => entry.trim())
-        .filter((entry) => entry.includes('@')).length;
-      summary[k] = count > 0 ? `PRESENT(${count})` : 'UNSET';
+      const allowlist = inspectEmailAllowlist();
+      if (allowlist.valid) {
+        summary[k] = `PRESENT(${allowlist.recipients.size})`;
+      } else if (allowlist.status === 'missing') {
+        summary[k] = 'UNSET';
+      } else {
+        summary[k] = allowlist.status.toUpperCase();
+      }
     } else if (k === 'ADMIN_CONTACT_EMAIL') {
       summary[k] = process.env.ADMIN_CONTACT_EMAIL?.trim() ? 'PRESENT' : 'DEFAULT';
     } else if (k === 'ACADEMIC_VERIFICATION_ENFORCEMENT') {
@@ -192,8 +200,9 @@ try {
   validateWeights(PLACEMENT_V2_NOMINAL_WEIGHTS, 'Placement Readiness v2');
   validateGeminiModels();
   if (process.env.NODE_ENV !== 'test') {
-    validateCloudinaryConfig();
     logEnvPresence();
+    validateCloudinaryConfig();
+    validateStagingEmailAllowlist();
     if (process.env.GEMINI_API_KEY) {
       verifyGeminiModelsLive().catch((err) => {
         console.warn('[startup] verifyGeminiModelsLive error:', err.message);
