@@ -98,7 +98,6 @@ export function usePlatformSync() {
         const secs = match ? parseInt(match[1], 10) : 900;
         setCooldowns(prev => ({ ...prev, [platformKey]: secs }));
       }
-      await refreshProfile();
     } catch (err) {
       if (err.status === 409) {
         setError('Sync operation is already in progress. Please wait a few minutes.');
@@ -108,6 +107,7 @@ export function usePlatformSync() {
         setError(sanitizeSyncMessage(err.message) || 'Sync failed');
       }
     } finally {
+      await refreshProfile().catch(() => {});
       setSyncing(null);
     }
   };

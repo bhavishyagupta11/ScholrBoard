@@ -113,12 +113,12 @@ export function CodingPage() {
       if (platform.action) {
         await platform.action();
       }
-      
-      await refreshProfile();
+
       setHandles((prev) => ({ ...prev, [platform.key]: '' }));
     } catch (err) {
       setError(sanitizeSyncMessage(err.message) || `Failed to sync ${platform.name}`);
     } finally {
+      await refreshProfile().catch(() => {});
       setSyncing(null);
     }
   };
