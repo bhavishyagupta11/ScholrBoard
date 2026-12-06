@@ -77,7 +77,12 @@ export const syncGithubProfile = async (userId, options = {}) => {
         metrics.issuesCount = previousGithubMetrics.issuesCount;
         metrics.qualifiedIssuesCount = previousGithubMetrics.qualifiedIssuesCount;
         metrics.prsAndIssues = previousGithubMetrics.prsAndIssues;
+        metrics.prSearchAvailable = true;
+      } else {
+        metrics.prSearchAvailable = false;
       }
+    } else {
+      metrics.prSearchAvailable = true;
     }
 
     if (metrics.calendarError) {
@@ -85,14 +90,22 @@ export const syncGithubProfile = async (userId, options = {}) => {
       // Preserve prior valid active days if current calendar fetch failed
       if (previousGithubMetrics.activeDaysLast365 !== undefined && previousGithubMetrics.activeDaysLast365 !== null) {
         metrics.activeDaysLast365 = previousGithubMetrics.activeDaysLast365;
+        metrics.calendarAvailable = true;
+      } else {
+        metrics.activeDaysLast365 = null;
+        metrics.calendarAvailable = false;
       }
+    } else {
+      metrics.calendarAvailable = Boolean(metrics.calendar?.weeks?.length || metrics.calendar);
     }
 
     profile.codingStats.rawMetrics.github = metrics;
     profile.codingStats.githubRepos = metrics.publicRepos ?? 0;
     profile.codingStats.githubFollowers = metrics.followers ?? 0;
     profile.codingStats.githubLastSyncedAt = now;
-    profile.codingStats.lastSyncedAt = now;
+    if (syncStatus === 'SYNCED') {
+      profile.codingStats.lastSyncedAt = now;
+    }
 
     if (metrics.calendar) {
       // GraphQL calendar succeeded
@@ -127,6 +140,7 @@ export const syncGithubProfile = async (userId, options = {}) => {
         profile.githubContributionCalendar.syncError = calendarSyncError;
       } else {
         // No prior calendar data
+        profile.codingStats.githubContributions = 0;
         profile.githubContributionCalendar = {
           source: 'github_graphql',
           calendarTotalContributions: 0,
@@ -161,6 +175,7 @@ export const syncGithubProfile = async (userId, options = {}) => {
       profile.platformSyncStates.github.sourceDataUpdatedAt = metrics.sourceDataUpdatedAt ? new Date(metrics.sourceDataUpdatedAt) : now;
       profile.platformSyncStates.github.dataHash = newDataHash;
       profile.platformSyncStates.github.error = null;
+      profile.platformSyncStates.github.errorCode = null;
       profile.platformSyncStates.github.consecutiveFailures = 0;
     } else {
       // Partial/incomplete sync: record PARTIAL status and do not refresh lastSuccessfulSync
@@ -170,6 +185,8 @@ export const syncGithubProfile = async (userId, options = {}) => {
       profile.platformSyncStates.github.sourceDataUpdatedAt = metrics.sourceDataUpdatedAt ? new Date(metrics.sourceDataUpdatedAt) : now;
       profile.platformSyncStates.github.dataHash = newDataHash;
       profile.platformSyncStates.github.error = combinedSyncError;
+      profile.platformSyncStates.github.errorCode = metrics.errorCode || 'PARTIAL_GRAPHQL';
+      profile.platformSyncStates.github.consecutiveFailures = 0;
     }
 
     // Save profile state before external activity upserts and score recalculation
@@ -253,21 +270,34 @@ export const syncGithubProfile = async (userId, options = {}) => {
     return updatedProfile;
   } catch (err) {
     const now = new Date();
-    const isRateLimit = String(err.message || '').toLowerCase().includes('rate limit');
-    const isAuthExpired = String(err.message || '').toLowerCase().includes('authentication failed');
+    const rawMsg = String(err.message || err);
+    const sanitizedMsg = rawMsg.replace(/GITHUB_TOKEN/gi, 'server provider authorization');
+    const isRateLimit = err.code === 'RATE_LIMITED' || sanitizedMsg.toLowerCase().includes('rate limit');
+    const isNotFound = err.code === 'INVALID_HANDLE' || sanitizedMsg.toLowerCase().includes('not found');
+    const isAuthExpired = err.code === 'TOKEN_REJECTED' || sanitizedMsg.toLowerCase().includes('authentication failed');
+    const isUnavailable = err.code === 'TIMEOUT' || err.code === 'INSUFFICIENT_PERMISSIONS' || sanitizedMsg.toLowerCase().includes('timed out');
 
     profile.lastSyncStatus = 'failed';
-    profile.lastSyncError = String(err.message || err);
+    profile.lastSyncError = sanitizedMsg;
     profile.consecutiveSyncFailures = (profile.consecutiveSyncFailures || 0) + 1;
     profile.lastFailedSyncAt = now;
     profile.codingStats.lastUpdated = now;
 
     if (!profile.platformSyncStates) profile.platformSyncStates = {};
     if (!profile.platformSyncStates.github) profile.platformSyncStates.github = {};
-    
-    profile.platformSyncStates.github.syncStatus = isRateLimit ? 'RATE_LIMITED' : (isAuthExpired ? 'AUTH_EXPIRED' : 'ERROR');
+
+    profile.platformSyncStates.github.syncStatus = isRateLimit
+      ? 'RATE_LIMITED'
+      : isNotFound
+        ? 'UNVERIFIED'
+        : isAuthExpired
+          ? 'AUTH_EXPIRED'
+          : isUnavailable
+            ? 'UNAVAILABLE'
+            : 'ERROR';
     profile.platformSyncStates.github.lastSyncAttempt = now;
-    profile.platformSyncStates.github.error = String(err.message || err);
+    profile.platformSyncStates.github.error = sanitizedMsg;
+    profile.platformSyncStates.github.errorCode = err.code || (isRateLimit ? 'RATE_LIMITED' : isNotFound ? 'INVALID_HANDLE' : 'PROVIDER_OUTAGE');
     profile.platformSyncStates.github.consecutiveFailures = profile.consecutiveSyncFailures;
     profile.platformSyncStates.github.activeMilestoneEventId = milestoneEventId;
 

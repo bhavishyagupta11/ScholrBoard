@@ -80,6 +80,10 @@ const githubMetricsSchema = new mongoose.Schema({
   qualifiedIssuesCount:     { type: Number, default: null },
   activeDaysLast365:        { type: Number, default: null },
   recentlyActiveRepos:      { type: Number, default: null },
+  prsError:                 { type: String, default: null },
+  calendarError:            { type: String, default: null },
+  calendarAvailable:        { type: Boolean, default: null },
+  prSearchAvailable:        { type: Boolean, default: null },
 }, { _id: false });
 
 const leetcodeMetricsSchema = new mongoose.Schema({
@@ -196,7 +200,7 @@ const singlePlatformSyncStateSchema = new mongoose.Schema({
   },
   syncStatus:                 {
     type: String,
-    enum: ['NOT_CONNECTED', 'CONNECTED', 'SYNCING', 'SYNCED', 'SUCCESS', 'IDLE', 'PARTIAL', 'STALE', 'RATE_LIMITED', 'AUTH_EXPIRED', 'UNAVAILABLE', 'ERROR', null],
+    enum: ['NOT_CONNECTED', 'CONNECTED', 'SYNCING', 'SYNCED', 'SUCCESS', 'IDLE', 'PARTIAL', 'STALE', 'RATE_LIMITED', 'AUTH_EXPIRED', 'UNVERIFIED', 'UNAVAILABLE', 'ERROR', null],
     default: 'NOT_CONNECTED',
   },
   activeMilestoneEventId:     { type: String, default: null },
@@ -206,6 +210,7 @@ const singlePlatformSyncStateSchema = new mongoose.Schema({
   sourceDataUpdatedAt:        { type: Date, default: null },
   dataHash:                   { type: String, default: null },
   error:                      { type: String, default: null },
+  errorCode:                  { type: String, default: null },
   consecutiveFailures:        { type: Number, default: 0 },
   calendarLastSuccessfulSync: { type: Date, default: null },
   calendarSyncError:          { type: String, default: null },
@@ -219,12 +224,12 @@ const resumeSyncStateSchema = new mongoose.Schema({
   extractedEvidenceHash: { type: String, default: null },
   syncStatus:            {
     type: String,
-    enum: ['NOT_CONNECTED', 'CONNECTED', 'SYNCING', 'SYNCED', 'SUCCESS', 'IDLE', 'PARTIAL', 'STALE', 'RATE_LIMITED', 'AUTH_EXPIRED', 'UNAVAILABLE', 'ERROR', null],
+    enum: ['NOT_CONNECTED', 'CONNECTED', 'SYNCING', 'SYNCED', 'SUCCESS', 'IDLE', 'PARTIAL', 'STALE', 'RATE_LIMITED', 'AUTH_EXPIRED', 'UNVERIFIED', 'UNAVAILABLE', 'ERROR', null],
     default: 'NOT_CONNECTED',
   },
   status:                {
     type: String,
-    enum: ['NOT_CONNECTED', 'CONNECTED', 'SYNCING', 'SYNCED', 'SUCCESS', 'IDLE', 'PARTIAL', 'STALE', 'RATE_LIMITED', 'AUTH_EXPIRED', 'UNAVAILABLE', 'ERROR', null],
+    enum: ['NOT_CONNECTED', 'CONNECTED', 'SYNCING', 'SYNCED', 'SUCCESS', 'IDLE', 'PARTIAL', 'STALE', 'RATE_LIMITED', 'AUTH_EXPIRED', 'UNVERIFIED', 'UNAVAILABLE', 'ERROR', null],
     default: 'NOT_CONNECTED',
   },
   error:                 { type: String, default: null },
@@ -270,7 +275,7 @@ const githubContributionCalendarSchema = new mongoose.Schema({
   lastSuccessfulSync:            { type: Date, default: null },
   syncStatus:                    {
     type: String,
-    enum: ['NOT_CONNECTED', 'CONNECTED', 'SYNCING', 'SYNCED', 'SUCCESS', 'IDLE', 'PARTIAL', 'STALE', 'RATE_LIMITED', 'AUTH_EXPIRED', 'UNAVAILABLE', 'ERROR', null],
+    enum: ['NOT_CONNECTED', 'CONNECTED', 'SYNCING', 'SYNCED', 'SUCCESS', 'IDLE', 'PARTIAL', 'STALE', 'RATE_LIMITED', 'AUTH_EXPIRED', 'UNVERIFIED', 'UNAVAILABLE', 'ERROR', null],
     default: 'NOT_CONNECTED',
   },
   syncError:                     { type: String, default: null },
@@ -328,6 +333,7 @@ const codingStatsSchema = new mongoose.Schema({
   githubLastSyncedAt:     { type: Date, default: null },
   leetcodeLastSyncedAt:   { type: Date, default: null },
   codeforcesLastSyncedAt: { type: Date, default: null },
+  lastAllSyncedAt:        { type: Date, default: null },
   lastSyncedAt:           { type: Date, default: null },
 
   // Sync Concurrency Protection
@@ -514,7 +520,7 @@ const profileSchema = new mongoose.Schema(
     // --- Sync Status & Throttling Metadata ---
     lastSyncStatus: {
       type: String,
-      enum: ['success', 'failed', 'cooldown', null],
+      enum: ['success', 'partial', 'failed', 'cooldown', null],
       default: null,
     },
     lastSyncError: {

@@ -6,6 +6,8 @@ import { ScoreBreakdownBar } from '../components/developer/ScoreBreakdownBar.jsx
 import { SyncButton } from '../components/developer/SyncButton.jsx';
 import { ContributionHeatmap } from '../components/developer/ContributionHeatmap.jsx';
 import { ScoreExplanationPanel } from '../components/developer/ScoreExplanationPanel.jsx';
+import PlatformStatusBadge from '../components/developer/PlatformStatusBadge.jsx';
+import { getEffectiveGithubWeight, sanitizeSyncMessage } from '../utils/syncMessage.js';
 import { 
   Github, 
   Award, 
@@ -202,8 +204,23 @@ export function DeveloperDashboard() {
 
   const rawMetrics = codingStats?.rawMetrics || {};
 
+  const ghSyncState = profile?.platformSyncStates?.github || {};
+  const isPartialGithub = ghSyncState.syncStatus === 'PARTIAL';
+  const effectiveGithubWeight = getEffectiveGithubWeight(scoreBreakdown);
+  const rawDisplaySyncError = syncError || lastSyncError;
+  const sanitizedNotice = Array.from(
+    new Set(
+      String(rawDisplaySyncError || '')
+        .split(/;\s*/)
+        .map((s) => sanitizeSyncMessage(s))
+        .filter(Boolean)
+    )
+  ).join('; ');
+  const lastFullSyncAt = codingStats?.lastAllSyncedAt || codingStats?.lastSyncedAt;
+  const lastAttemptAt = ghSyncState.lastSyncAttempt || profile?.platformSyncStates?.leetcode?.lastSyncAttempt || profile?.platformSyncStates?.codeforces?.lastSyncAttempt;
+
   return (
-    <div className="space-y-6 fade-in-up">
+    <div className="space-y-6">
       {/* ─── Header Section ──────────────────────────────────────────────────────── */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
@@ -215,13 +232,20 @@ export function DeveloperDashboard() {
         
         {isAnyPlatformLinked && (
           <div className="flex items-center gap-3">
-            <span className="text-xs subtle">
-              {codingStats?.lastSyncedAt ? (
-                <>Last synced: {new Date(codingStats.lastSyncedAt).toLocaleString()}</>
-              ) : (
-                'Never synced'
+            <div className="text-right text-xs subtle">
+              <span className="block">
+                {lastFullSyncAt
+                  ? `Last full sync: ${new Date(lastFullSyncAt).toLocaleString()}`
+                  : lastAttemptAt
+                    ? `Last attempt: ${new Date(lastAttemptAt).toLocaleString()}`
+                    : 'Never synced'}
+              </span>
+              {lastFullSyncAt && lastAttemptAt && new Date(lastAttemptAt) > new Date(lastFullSyncAt) && (
+                <span className="block text-[10px] opacity-80">
+                  Latest attempt: {new Date(lastAttemptAt).toLocaleString()}
+                </span>
               )}
-            </span>
+            </div>
             <SyncButton 
               onSync={syncAll}
               isSyncing={syncing === 'all'}
@@ -231,30 +255,38 @@ export function DeveloperDashboard() {
         )}
       </div>
 
-      {/* Sync / Profile error alert banners */}
-      {!dismissedSyncError && (syncError || lastSyncError) && (
+      {/* Sync / Profile notice or alert banners */}
+      {!dismissedSyncError && sanitizedNotice && (
         <div 
           className="flex items-start gap-3 p-4 rounded-xl border text-sm"
-          style={{ 
-            background: 'rgba(239, 68, 68, 0.08)', 
-            borderColor: 'var(--danger-color)', 
-            color: 'var(--danger-color)' 
-          }}
-          role="alert"
+          style={
+            isPartialGithub && profile?.lastSyncStatus !== 'failed'
+              ? {
+                  background: 'rgba(245, 158, 11, 0.10)',
+                  borderColor: 'rgba(245, 158, 11, 0.35)',
+                  color: '#f59e0b',
+                }
+              : {
+                  background: 'rgba(239, 68, 68, 0.08)',
+                  borderColor: 'var(--danger-color)',
+                  color: 'var(--danger-color)',
+                }
+          }
+          role={isPartialGithub && profile?.lastSyncStatus !== 'failed' ? 'status' : 'alert'}
         >
           <AlertTriangle size={18} className="shrink-0 mt-0.5" />
           <div className="space-y-1">
-            <div className="font-bold">Synchronization Error</div>
-            <p className="text-xs">
-              {Array.from(new Set(String(syncError || lastSyncError).split(/;\s*/).map(s => s.trim()).filter(Boolean))).join('; ')}
-            </p>
+            <div className="font-bold">
+              {isPartialGithub && profile?.lastSyncStatus !== 'failed' ? 'Partial Synchronization Notice' : 'Synchronization Error'}
+            </div>
+            <p className="text-xs">{sanitizedNotice}</p>
             <button 
               onClick={() => {
                 if (setSyncError) setSyncError(null);
                 setDismissedSyncError(true);
               }}
               className="text-xs font-semibold underline cursor-pointer mt-1 block"
-              style={{ color: 'var(--danger-color)' }}
+              style={{ color: isPartialGithub && profile?.lastSyncStatus !== 'failed' ? '#f59e0b' : 'var(--danger-color)' }}
             >
               Dismiss notification
             </button>
@@ -290,8 +322,12 @@ export function DeveloperDashboard() {
           
           <div className="grid grid-cols-2 md:grid-cols-4 gap-3 border-t pt-4" style={{ borderColor: 'var(--border-color)' }}>
             <div>
-              <div className="text-[10px] uppercase font-semibold text-secondary" style={{ color: 'var(--text-secondary)' }}>GitHub Score</div>
-              <div className="text-lg font-bold" style={{ color: 'var(--primary-cyan)' }}>{githubScore}</div>
+              <div className="text-[10px] uppercase font-semibold text-secondary" style={{ color: 'var(--text-secondary)' }}>
+                GitHub Score {isPartialGithub && effectiveGithubWeight > 0 ? '(Public)' : ''}
+              </div>
+              <div className="text-lg font-bold" style={{ color: 'var(--primary-cyan)' }}>
+                {githubUser ? (effectiveGithubWeight > 0 ? githubScore : 'Unavailable') : '—'}
+              </div>
             </div>
             <div>
               <div className="text-[10px] uppercase font-semibold text-secondary" style={{ color: 'var(--text-secondary)' }}>DSA Score</div>
@@ -608,19 +644,29 @@ export function DeveloperDashboard() {
                   <span className="font-semibold text-xs text-secondary" style={{ color: 'var(--text-secondary)' }}>GitHub Connection</span>
                 </div>
                 {githubUser ? (
-                  <span className="w-2 h-2 rounded-full bg-emerald-500" title="Linked" />
+                  <PlatformStatusBadge
+                    platform="github"
+                    connectionStatus="LINKED"
+                    syncStatus={ghSyncState.syncStatus || (profile?.codingStats?.githubLastSyncedAt ? 'SYNCED' : 'CONNECTED')}
+                    error={sanitizedNotice}
+                  />
                 ) : (
-                  <span className="w-2 h-2 rounded-full" style={{ backgroundColor: 'var(--border-color)' }} title="Not connected" />
+                  <PlatformStatusBadge platform="github" connectionStatus="UNLINKED" />
                 )}
               </div>
               <p className="text-sm font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
                 {githubUser ? `@${githubUser}` : 'Not Linked'}
               </p>
-              {profile?.codingStats?.githubLastSyncedAt && (
+              {ghSyncState.lastSuccessfulSync ? (
                 <span className="text-[10px] subtle block mt-1" style={{ color: 'var(--text-muted)' }}>
-                  Synced: {new Date(profile.codingStats.githubLastSyncedAt).toLocaleDateString()}
+                  Full sync: {new Date(ghSyncState.lastSuccessfulSync).toLocaleString()}
                 </span>
-              )}
+              ) : (ghSyncState.lastSyncAttempt || profile?.codingStats?.githubLastSyncedAt) ? (
+                <span className="text-[10px] subtle block mt-1" style={{ color: 'var(--text-muted)' }}>
+                  {isPartialGithub ? 'Public sync attempt: ' : 'Attempt: '}
+                  {new Date(ghSyncState.lastSyncAttempt || profile.codingStats.githubLastSyncedAt).toLocaleString()}
+                </span>
+              ) : null}
             </div>
             <div className="pt-3">
               {githubUser ? (

@@ -1,12 +1,17 @@
 import { useState, useEffect } from 'react';
-import { NavLink, Outlet, useNavigate } from 'react-router-dom';
+import { NavLink, useNavigate } from 'react-router-dom';
 import { Code2, FileText, LayoutDashboard, Upload, Table2, UserSquare2, LogOut, MessageSquare, Award, Calendar, Briefcase, LifeBuoy, X } from 'lucide-react';
 import { Topbar } from '../components/Topbar.jsx';
+import { RouteOutlet } from '../components/RouteBoundary.jsx';
+import { prefetchRoleRoutes, prefetchRoutePath } from '../routes/routeRegistry.js';
+import { scheduleIdlePrefetch } from '../utils/routeLoader.js';
 import { useAuth } from '../contexts/AuthContext.jsx';
 
 export function StudentLayout() {
 	const navigate = useNavigate();
 	const { user, logout } = useAuth();
+
+	useEffect(() => scheduleIdlePrefetch(() => prefetchRoleRoutes('student')), []);
 	
 	const [isCollapsed, setIsCollapsed] = useState(() => {
 		return localStorage.getItem('sidebar-collapsed') === 'true';
@@ -84,7 +89,7 @@ export function StudentLayout() {
 			{/* Sidebar */}
 			<aside 
 				className={`sidebar-panel flex flex-col p-4 border-r md:h-screen md:sticky md:top-0
-					fixed inset-y-0 left-0 z-50 w-[260px] md:w-auto md:translate-x-0 md:z-20 transition-all duration-300
+					fixed inset-y-0 left-0 z-50 w-[260px] md:w-auto md:translate-x-0 md:z-20 transition-all duration-150
 					${isMobileOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0'}
 					${isCollapsed ? 'md:w-20 md:p-3' : 'md:w-[248px]'}
 				`}
@@ -116,6 +121,9 @@ export function StudentLayout() {
 						<NavLink 
 							key={to} 
 							to={to} 
+							onMouseEnter={() => prefetchRoutePath(to)}
+							onFocus={() => prefetchRoutePath(to)}
+							onPointerDown={() => prefetchRoutePath(to)}
 							className={navLinkClass}
 							title={isCollapsed ? label : ''}
 						>
@@ -142,7 +150,7 @@ export function StudentLayout() {
 			<div className="flex flex-col min-h-screen min-w-0">
 				<Topbar onMenuClick={toggleSidebar} />
 				<main className="flex-1 min-w-0 space-y-6 p-4 md:p-6">
-					<Outlet />
+					<RouteOutlet skeletonLabel="Loading student workspace..." />
 				</main>
 			</div>
 		</div>

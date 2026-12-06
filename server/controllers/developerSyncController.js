@@ -7,6 +7,7 @@ import { syncLinkedinProfile } from '../services/linkedinSyncService.js';
 
 // Cooldown duration: 15 minutes (900,000 milliseconds)
 const COOLDOWN_MS = 15 * 60 * 1000;
+const PARTIAL_COOLDOWN_MS = 60 * 1000;
 // Failure Throttling Window: 15 minutes
 const FAILURE_WINDOW_MS = 15 * 60 * 1000;
 
@@ -15,8 +16,9 @@ export const resolveSyncErrorStatus = (error) => {
   const msg = String(error?.message || '').toLowerCase();
   if (msg.includes('rate limit')) return 429;
   if (msg.includes('not found')) return 404;
+  if (msg.includes('timed out')) return 504;
   if (msg.includes('authentication failed') || msg.includes('token') || msg.includes('unauthorized')) return 503;
-  if (msg.includes('api error') || msg.includes('timed out') || msg.includes('abort') || msg.includes('fetch')) return 502;
+  if (msg.includes('api error') || msg.includes('abort') || msg.includes('fetch')) return 502;
   return 500;
 };
 
@@ -33,17 +35,26 @@ const verifyThrottlingAndCooldown = (profile, platform) => {
     }
   }
 
-  // 2. Cooldown check: 15 minutes since last sync
+  // 2. Cooldown check: 15 minutes since full sync (60 seconds after partial GitHub REST-only sync)
   let lastSynced = null;
-  if (platform === 'github') lastSynced = profile.codingStats?.githubLastSyncedAt;
-  else if (platform === 'leetcode') lastSynced = profile.codingStats?.leetcodeLastSyncedAt;
-  else if (platform === 'codeforces') lastSynced = profile.codingStats?.codeforcesLastSyncedAt;
-  else lastSynced = profile.codingStats?.lastSyncedAt;
+  let effectiveCooldownMs = COOLDOWN_MS;
+  if (platform === 'github') {
+    lastSynced = profile.codingStats?.githubLastSyncedAt;
+    if (profile.platformSyncStates?.github?.syncStatus === 'PARTIAL') {
+      effectiveCooldownMs = PARTIAL_COOLDOWN_MS;
+    }
+  } else if (platform === 'leetcode') {
+    lastSynced = profile.codingStats?.leetcodeLastSyncedAt;
+  } else if (platform === 'codeforces') {
+    lastSynced = profile.codingStats?.codeforcesLastSyncedAt;
+  } else {
+    lastSynced = profile.codingStats?.lastAllSyncedAt || profile.codingStats?.lastSyncedAt;
+  }
 
   if (lastSynced) {
     const elapsedSyncMs = now - new Date(lastSynced).getTime();
-    if (elapsedSyncMs < COOLDOWN_MS) {
-      return { inCooldown: true, remainingMs: COOLDOWN_MS - elapsedSyncMs };
+    if (elapsedSyncMs < effectiveCooldownMs) {
+      return { inCooldown: true, remainingMs: effectiveCooldownMs - elapsedSyncMs };
     }
   }
 
@@ -83,12 +94,18 @@ export const syncGithub = async (req, res) => {
     await acquireSyncLock(userId);
     try {
       const updated = await syncGithubProfile(userId);
+      const isPartial = updated.platformSyncStates?.github?.syncStatus === 'PARTIAL';
       return res.json({
         success: true,
-        message: 'GitHub profile synced successfully',
+        partial: isPartial,
+        syncStatus: updated.platformSyncStates?.github?.syncStatus || 'SYNCED',
+        message: isPartial
+          ? (updated.lastSyncError || 'Public GitHub metrics synced; contribution calendar and PR analytics are currently unavailable.')
+          : 'GitHub profile synced successfully',
         codingStats: updated.codingStats,
         githubScore: updated.githubScore,
         developerScore: updated.developerScore,
+        scoreBreakdown: updated.scoreBreakdown,
         githubContributionCalendar: updated.githubContributionCalendar,
         platformSyncStates: updated.platformSyncStates,
       });
@@ -262,32 +279,57 @@ export const syncAllPlatforms = async (req, res) => {
 
     await acquireSyncLock(userId);
     try {
+      const platformErrors = [];
       // Sync each connected platform sequentially to avoid API concurrency lock problems
       if (github) {
-        await syncGithubProfile(userId).catch(err => console.warn('Sync All (GitHub) failed:', err.message));
+        await syncGithubProfile(userId).catch((err) => {
+          console.warn('Sync All (GitHub) failed:', err.message);
+          platformErrors.push(`GitHub: ${String(err.message || 'sync failed').replace(/GITHUB_TOKEN/gi, 'server authorization')}`);
+        });
       }
       if (leetcode) {
-        await syncLeetcodeProfile(userId).catch(err => console.warn('Sync All (LeetCode) failed:', err.message));
+        await syncLeetcodeProfile(userId).catch((err) => {
+          console.warn('Sync All (LeetCode) failed:', err.message);
+          platformErrors.push(`LeetCode: ${err.message}`);
+        });
       }
       if (codeforces) {
-        await syncCodeforcesProfile(userId).catch(err => console.warn('Sync All (Codeforces) failed:', err.message));
+        await syncCodeforcesProfile(userId).catch((err) => {
+          console.warn('Sync All (Codeforces) failed:', err.message);
+          platformErrors.push(`Codeforces: ${err.message}`);
+        });
       }
 
       // Reload fresh profile
       const updated = await Profile.findOne({ userId });
-      
-      // Update overall sync status metadata
+
+      // Update overall sync status metadata without discarding partial/failed provider notices
       const now = new Date();
-      updated.codingStats.lastSyncedAt = now;
-      updated.lastSyncStatus = 'success';
-      updated.lastSyncError = null;
+      updated.codingStats.lastAllSyncedAt = now;
+      const ghPartialMsg = github && updated.platformSyncStates?.github?.syncStatus === 'PARTIAL'
+        ? updated.platformSyncStates?.github?.error
+        : null;
+      const combinedNotices = Array.from(new Set([...platformErrors, ghPartialMsg].filter(Boolean))).join('; ') || null;
+      if (updated.platformSyncStates?.github?.syncStatus === 'SYNCED' || !github) {
+        if (platformErrors.length === 0) {
+          updated.codingStats.lastSyncedAt = now;
+        }
+      }
+      updated.lastSyncStatus = platformErrors.length > 0 && platformErrors.length === [github, leetcode, codeforces].filter(Boolean).length
+        ? 'failed'
+        : 'success';
+      updated.lastSyncError = combinedNotices;
       await updated.save();
 
       return res.json({
         success: true,
-        message: 'All platforms synced successfully',
+        partial: Boolean(combinedNotices),
+        message: combinedNotices || 'All platforms synced successfully',
         codingStats: updated.codingStats,
-        developerScore: updated.developerScore
+        githubScore: updated.githubScore,
+        developerScore: updated.developerScore,
+        scoreBreakdown: updated.scoreBreakdown,
+        platformSyncStates: updated.platformSyncStates,
       });
     } finally {
       await releaseSyncLock(userId);

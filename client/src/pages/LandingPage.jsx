@@ -8,6 +8,8 @@ import {
 import { useScrollAnimation, useStaggeredAnimation } from '../hooks/useScrollAnimation.js';
 import { useAuth } from '../contexts/AuthContext.jsx';
 import { useTheme } from '../contexts/ThemeContext.jsx';
+import { prefetchRoleRoutes, prefetchRoutePath } from '../routes/routeRegistry.js';
+import { scheduleIdlePrefetch } from '../utils/routeLoader.js';
 
 // ─── Carousel slides using real platform screenshots ──────────────────────────
 const CAROUSEL_SLIDES = [
@@ -31,6 +33,8 @@ export function LandingPage() {
   const { user, logout } = useAuth();
   
   const role = user?.role || localStorage.getItem('role');
+
+  useEffect(() => scheduleIdlePrefetch(() => prefetchRoleRoutes('public')), []);
   
   const getDashboardPath = () => {
     if (role === 'student') return '/student';
@@ -253,9 +257,9 @@ export function LandingPage() {
               </div>
             ) : (
               <div className="grid grid-cols-3 gap-2">
-                <Link to="/login/student" className="btn btn-outline py-2 text-center text-sm font-bold" onClick={() => setMobileOpen(false)}>Student</Link>
-                <Link to="/login/faculty" className="btn btn-outline py-2 text-center text-sm font-bold" onClick={() => setMobileOpen(false)}>Faculty</Link>
-                <Link to="/login/admin" className="btn btn-outline py-2 text-center text-sm font-bold" onClick={() => setMobileOpen(false)}>Admin</Link>
+                <Link to="/login/student" onMouseEnter={() => prefetchRoutePath('/login/student')} onFocus={() => prefetchRoutePath('/login/student')} className="btn btn-outline py-2 text-center text-sm font-bold" onClick={() => setMobileOpen(false)}>Student</Link>
+                <Link to="/login/faculty" onMouseEnter={() => prefetchRoutePath('/login/faculty')} onFocus={() => prefetchRoutePath('/login/faculty')} className="btn btn-outline py-2 text-center text-sm font-bold" onClick={() => setMobileOpen(false)}>Faculty</Link>
+                <Link to="/login/admin" onMouseEnter={() => prefetchRoutePath('/login/admin')} onFocus={() => prefetchRoutePath('/login/admin')} className="btn btn-outline py-2 text-center text-sm font-bold" onClick={() => setMobileOpen(false)}>Admin</Link>
               </div>
             )}
           </div>
@@ -305,6 +309,8 @@ export function LandingPage() {
               <div className="flex flex-wrap gap-3 pt-1">
                 <Link 
                   to={role ? getDashboardPath() : '/login/student'} 
+                  onMouseEnter={() => prefetchRoutePath(role ? getDashboardPath() : '/login/student')}
+                  onFocus={() => prefetchRoutePath(role ? getDashboardPath() : '/login/student')}
                   className="btn btn-primary px-7 py-3.5 text-base font-bold flex items-center gap-2"
                 >
                   <LayoutGrid size={17} />

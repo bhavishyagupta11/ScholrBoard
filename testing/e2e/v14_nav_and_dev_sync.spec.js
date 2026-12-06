@@ -1,0 +1,195 @@
+import { test, expect } from '@playwright/test';
+import { loginViaUI, loadTestUsers } from '../helpers/auth.js';
+
+const API_BASE = process.env.E2E_API_URL || 'http://localhost:5000/api';
+
+test.describe('V14 Navigation Responsiveness, Fault Isolation & Developer Sync Regressions', () => {
+  test('AI Coach -> Certificates updates URL, sidebar, and main view immediately even with pending AI chat and 5s chunk delay', async ({ page }) => {
+    await loginViaUI(page, 'student');
+
+    // Hold AI chat response 5000ms
+    await page.route('**/api/ai/chat', async (route) => {
+      await new Promise((r) => setTimeout(r, 5000));
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ success: true, response: 'Late AI response', conversationId: 'conv1' }),
+      });
+    });
+
+    await page.goto('/student/ai-chat');
+    await expect(page.locator('h1', { hasText: 'AI Coach' })).toBeVisible();
+    await page.getByPlaceholder('Ask your AI coach anything...').fill('What skills should I prioritize?');
+    await page.locator('form button[type="submit"]').click();
+    await expect(page.getByText('Analyzing profile and generating response...')).toBeVisible();
+
+    // Click Certificates while AI Coach call is in flight -> AI Coach must unmount immediately
+    const t0 = Date.now();
+    await page.locator('aside a[href="/student/certificates"]').click();
+    await expect(page).toHaveURL(/\/student\/certificates/);
+    await expect(page.locator('aside a[href="/student/certificates"]')).toHaveClass(/nav-item-active/);
+    await expect(page.locator('h1', { hasText: 'Certificates' })).toBeVisible({ timeout: 5000 });
+    expect(Date.now() - t0).toBeLessThan(1500);
+    await expect(page.getByPlaceholder('Ask your AI coach anything...')).toHaveCount(0);
+  });
+
+  test('Delayed route chunk shows in-shell skeleton immediately and rapid subsequent navigation wins without late overwrite', async ({ page }) => {
+    await loginViaUI(page, 'student');
+
+    // Navigate from dashboard so student shell is loaded cleanly; intercept Certificates module with 3.5s delay
+    await page.goto('/student/ai-chat');
+    await expect(page.locator('h1', { hasText: 'AI Coach' })).toBeVisible();
+
+    await page.route('**/CertificatesPage*', async (route) => {
+      await new Promise((r) => setTimeout(r, 3500));
+      await route.continue();
+    });
+
+    await page.route('**/api/opportunities/matching', async (route) => {
+      await new Promise((r) => setTimeout(r, 2500));
+      await route.continue();
+    });
+
+    // Click Certificates -> URL & sidebar must flip & AI Coach must disappear immediately (never left frozen on screen)
+    await page.locator('aside a[href="/student/certificates"]').click();
+    await expect(page).toHaveURL(/\/student\/certificates/);
+    await expect(page.locator('aside a[href="/student/certificates"]')).toHaveClass(/nav-item-active/);
+    await expect(page.getByPlaceholder('Ask your AI coach anything...')).toHaveCount(0);
+
+    // Click Placements shortly after -> Placements must win and never get overwritten when delayed Certificates finishes
+    await page.locator('aside a[href="/student/placements"]').click();
+    await expect(page).toHaveURL(/\/student\/placements/);
+    await expect(page.locator('h1', { hasText: 'Placements' })).toBeVisible({ timeout: 8000 });
+    await page.waitForTimeout(3800);
+    await expect(page).toHaveURL(/\/student\/placements/);
+    await expect(page.locator('h1', { hasText: 'Placements' })).toBeVisible();
+  });
+
+  test('Chunk load failure stays isolated inside the route outlet and recovers cleanly when navigating away', async ({ page }) => {
+    await loginViaUI(page, 'student');
+    await page.goto('/student/ai-chat');
+    await expect(page.locator('h1', { hasText: 'AI Coach' })).toBeVisible();
+
+    await page.route('**/DeveloperDashboard*', (route) => route.abort('failed'));
+    await page.locator('aside a[href="/student/developer"]').click();
+
+    await expect(page.getByTestId('route-error-fallback')).toBeVisible({ timeout: 8000 });
+    await expect(page.locator('aside')).toBeVisible();
+
+    await page.unroute('**/DeveloperDashboard*');
+    await page.locator('aside a[href="/student/certificates"]').click();
+    await expect(page).toHaveURL(/\/student\/certificates/);
+    await expect(page.locator('h1', { hasText: 'Certificates' })).toBeVisible({ timeout: 5000 });
+  });
+
+  test('Public Landing, modal portal switching, Escape close, mobile drawer, and multi-role sidebars transition cleanly', async ({ page }) => {
+    // Public landing & modal role switcher
+    await page.goto('/');
+    await page.locator('a[href="/login/student"]').first().click();
+    await expect(page.locator('.auth-overlay-dialog')).toBeVisible();
+    await page.locator('.auth-overlay-dialog a[href="/login/faculty"]').click();
+    await expect(page).toHaveURL(/\/login\/faculty/);
+    await expect(page.locator('.auth-overlay-title')).toContainText(/Faculty/i);
+    await page.locator('.auth-overlay-dialog a[href="/login/admin"]').click();
+    await expect(page).toHaveURL(/\/login\/admin/);
+    await page.keyboard.press('Escape');
+    await expect(page).toHaveURL('/');
+
+    // Mobile Student drawer navigation
+    await page.setViewportSize({ width: 390, height: 844 });
+    await loginViaUI(page, 'student');
+    await page.goto('/student/ai-chat');
+    await page.locator('header button').first().click();
+    const mobCerts = page.locator('aside a[href="/student/certificates"]');
+    await expect(mobCerts).toBeVisible();
+    await mobCerts.click();
+    await expect(page).toHaveURL(/\/student\/certificates/);
+    await expect(page.locator('h1', { hasText: 'Certificates' })).toBeVisible();
+
+    // Faculty & Admin desktop transitions (clean session per role so active student session doesn't redirect /login/*)
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.getByRole('button', { name: 'Logout' }).click().catch(async () => {
+      await page.evaluate(() => localStorage.clear());
+    });
+    await loginViaUI(page, 'faculty');
+    await page.locator('aside a[href="/faculty/od-approvals"]').click();
+    await expect(page.locator('h1', { hasText: 'On-Duty' })).toBeVisible();
+
+    await page.getByRole('button', { name: 'Logout' }).click().catch(async () => {
+      await page.evaluate(() => localStorage.clear());
+    });
+    await loginViaUI(page, 'admin');
+    await page.locator('aside a[href="/admin/advisors"]').click();
+    await expect(page.locator('h1', { hasText: 'Advisor Mappings' })).toBeVisible();
+  });
+
+  test('Developer Dashboard and Coding Page display partial GitHub weights consistently without exposing GITHUB_TOKEN', async ({ page }) => {
+    const { users } = loadTestUsers();
+    const studentToken = users.student.token;
+
+    await page.route(`${API_BASE}/profile/me`, async (route) => {
+      const response = await route.fetch();
+      const json = await response.json();
+      json.profile = {
+        ...(json.profile || {}),
+        lastSyncStatus: 'success',
+        lastSyncError: 'GITHUB_TOKEN is not configured on the server',
+        githubScore: 44,
+        dsaScore: 89,
+        cpScore: 1,
+        developerScore: 81,
+        scoreBreakdown: {
+          dsaScore: 89,
+          dsaWeight: 0.3,
+          cpScore: 1,
+          cpWeight: 0.15,
+          repoQualityScore: 18,
+          repoQualityWeight: 0.2,
+          breadthScore: 96,
+          breadthWeight: 0.1,
+          engActivityScore: null,
+          engActivityWeight: 0,
+          githubWeight: 0.3,
+          totalEffectiveWeight: 0.75,
+        },
+        developerScoreMeta: { score: 81, coverage: 75, confidence: 'High', freshness: 'Fresh' },
+        codingStats: {
+          ...(json.profile?.codingStats || {}),
+          profiles: { github: 'octocat', leetcode: 'leetcode_qa', codeforces: '' },
+          githubRepos: 12,
+          githubContributions: 0,
+          lastSyncedAt: null,
+          githubLastSyncedAt: new Date().toISOString(),
+          rawMetrics: {
+            github: { publicRepos: 12, stars: 8, forks: 2, activeDaysLast365: null, prsError: 'unavailable', calendarAvailable: false, prSearchAvailable: false },
+          },
+        },
+        githubContributionCalendar: { weeks: [], syncStatus: 'UNAVAILABLE' },
+        platformSyncStates: {
+          github: { connectionStatus: 'LINKED', syncStatus: 'PARTIAL', lastSyncAttempt: new Date().toISOString(), lastSuccessfulSync: null, error: 'GITHUB_TOKEN is not configured on the server' },
+          leetcode: { connectionStatus: 'LINKED', syncStatus: 'SYNCED', lastSuccessfulSync: new Date().toISOString() },
+        },
+      };
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(json) });
+    });
+
+    expect(studentToken).toBeTruthy();
+    await loginViaUI(page, 'student');
+    await page.goto('/student/developer');
+    await expect(page.locator('h1', { hasText: 'Developer Dashboard' })).toBeVisible();
+
+    const bodyText = await page.locator('body').innerText();
+    expect(bodyText).not.toMatch(/GITHUB_TOKEN/i);
+    await expect(page.getByText('Partial Synchronization Notice')).toBeVisible();
+    await expect(page.getByText(/GitHub:\s*40%/)).toBeVisible();
+    await expect(page.getByText(/Public sync attempt:/)).toBeVisible();
+
+    await page.getByRole('button', { name: /Why is my score 81/i }).click();
+    await expect(page.getByText(/Unavailable \(contribution calendar could not be verified\)/)).toBeVisible();
+    await expect(page.getByText(/Unavailable \(PR analytics could not be verified\)/)).toBeVisible();
+
+    await page.goto('/student/coding');
+    await expect(page.locator('h1', { hasText: 'Coding Profiles' })).toBeVisible();
+    await expect(page.getByText('Partial').first()).toBeVisible();
+  });
+});

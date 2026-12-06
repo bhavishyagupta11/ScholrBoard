@@ -16,6 +16,7 @@ import {
   GitFork, 
   GitPullRequest 
 } from 'lucide-react';
+import { isGithubCalendarAvailable, isGithubPrSearchAvailable } from '../../utils/syncMessage.js';
 
 /**
  * ScoreExplanationPanel — Expandable explanation panel for Developer Score
@@ -77,18 +78,22 @@ export function ScoreExplanationPanel({ profile, developerScore: propScore, deve
   const lcHard = rawMetrics.leetcode?.hardSolved || 0;
   const lcActiveDays = rawMetrics.leetcode?.activeSubmitDays || 0;
 
+  const calendarAvailable = isGithubCalendarAvailable(profile);
+  const prSearchAvailable = isGithubPrSearchAvailable(profile);
   const ghWeeks = profile?.githubContributionCalendar?.weeks || [];
-  let ghActiveDays = 0;
-  if (ghWeeks.length > 0) {
+  let ghActiveDays = null;
+  if (calendarAvailable && ghWeeks.length > 0) {
     ghActiveDays = ghWeeks.reduce((acc, w) => 
       acc + (w.contributionDays?.filter(d => (d.contributionCount || d.count) > 0).length || 0), 0
     );
-  } else {
-    ghActiveDays = codingStats.githubContributions || 0;
+  } else if (calendarAvailable && rawMetrics.github?.activeDaysLast365 != null) {
+    ghActiveDays = rawMetrics.github.activeDaysLast365;
   }
 
-  const streakDays = profile?.githubContributionCalendar?.currentStreak || codingStats.githubStreak || 0;
-  const streakScore = Math.min(100, Math.round((streakDays / 60) * 100));
+  const streakDays = calendarAvailable
+    ? (profile?.githubContributionCalendar?.currentStreak || codingStats.githubStreak || 0)
+    : null;
+  const streakScore = streakDays !== null ? Math.min(100, Math.round((streakDays / 60) * 100)) : null;
 
   const cfRating = rawMetrics.codeforces?.rating || codingStats.codeforcesRating || 0;
   const cfLastContestAt = rawMetrics.codeforces?.lastContestAt;
@@ -262,10 +267,16 @@ export function ScoreExplanationPanel({ profile, developerScore: propScore, deve
                 <span className="text-cyan-400 shrink-0">→</span>
                 <div>
                   <span className="font-semibold text-cyan-300">GitHub:</span>{' '}
-                  <span>{ghActiveDays} activity days in last year</span>
-                  <span className="block text-[10px] text-neutral-400 font-sans mt-0.5">
-                    (includes anonymized private contributions if enabled in GitHub settings)
-                  </span>
+                  {calendarAvailable && ghActiveDays !== null ? (
+                    <>
+                      <span>{ghActiveDays} activity days in last year</span>
+                      <span className="block text-[10px] text-neutral-400 font-sans mt-0.5">
+                        (includes anonymized private contributions if enabled in GitHub settings)
+                      </span>
+                    </>
+                  ) : (
+                    <span className="text-amber-300">Unavailable (contribution calendar could not be verified)</span>
+                  )}
                 </div>
               </li>
 
@@ -274,7 +285,11 @@ export function ScoreExplanationPanel({ profile, developerScore: propScore, deve
                 <span className="text-cyan-400 shrink-0">→</span>
                 <div>
                   <span className="font-semibold text-cyan-300">Streak:</span>{' '}
-                  <span>{streakDays} days; streakScore = min(100, {streakDays}/60 × 100) = {streakScore}</span>
+                  {calendarAvailable && streakDays !== null ? (
+                    <span>{streakDays} days; streakScore = min(100, {streakDays}/60 × 100) = {streakScore}</span>
+                  ) : (
+                    <span className="text-amber-300">Unavailable without verified contribution calendar</span>
+                  )}
                 </div>
               </li>
 
@@ -337,8 +352,12 @@ export function ScoreExplanationPanel({ profile, developerScore: propScore, deve
               <li className="flex items-start gap-2">
                 <span className="text-cyan-400 shrink-0">→</span>
                 <div>
-                  <span className="font-semibold text-cyan-300">Pull Requests:</span>{' '}
-                  <span>{qualifiedMergedPRs} qualified merged PRs (per-repo capped, non-trivial)</span>
+                  <span className="font-semibold text-cyan-300">Pull requests:</span>{' '}
+                  {prSearchAvailable ? (
+                    <span>{qualifiedMergedPRs} qualified merged PRs (per-repo capped, non-trivial)</span>
+                  ) : (
+                    <span className="text-amber-300">Unavailable (PR analytics could not be verified)</span>
+                  )}
                 </div>
               </li>
 

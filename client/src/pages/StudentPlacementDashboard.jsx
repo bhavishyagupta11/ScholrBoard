@@ -48,14 +48,15 @@ export function StudentPlacementDashboard() {
   const headerRef = useScrollAnimation({ animationClass: 'fade-in-up', delay: 0.1 });
   const gridRef = useScrollAnimation({ animationClass: 'fade-in-up', delay: 0.2 });
 
-  const fetchPlacementData = useCallback(async () => {
+  const fetchPlacementData = useCallback(async (signal) => {
     setLoadingOps(true);
     setLoadingApps(true);
     try {
       const [opsRes, appsRes] = await Promise.all([
-        opportunitiesApi.getMatching(),
-        applicationsApi.getMyHistory(),
+        opportunitiesApi.getMatching(signal ? { signal } : {}),
+        applicationsApi.getMyHistory(signal ? { signal } : {}),
       ]);
+      if (signal?.aborted) return;
       setMatchingOps(opsRes.opportunities || []);
       setMyApps(appsRes.applications || []);
       
@@ -64,34 +65,43 @@ export function StudentPlacementDashboard() {
         setResumeUrl(profile.resumeUrl);
       }
     } catch (err) {
+      if (err?.name === 'AbortError' || signal?.aborted) return;
       setError(err.message || 'Failed to load placement data');
     } finally {
-      setLoadingOps(false);
-      setLoadingApps(false);
+      if (!signal?.aborted) {
+        setLoadingOps(false);
+        setLoadingApps(false);
+      }
     }
   }, [profile?.resumeUrl]);
 
-  const fetchScholarshipData = useCallback(async () => {
+  const fetchScholarshipData = useCallback(async (signal) => {
     setLoadingScholarships(true);
     setLoadingScholarshipHistory(true);
     try {
       const [scholarshipsRes, historyRes] = await Promise.all([
-        scholarshipsApi.getMatching({ annualIncome }),
-        scholarshipsApi.getMyHistory(),
+        scholarshipsApi.getMatching({ annualIncome }, signal ? { signal } : {}),
+        scholarshipsApi.getMyHistory(signal ? { signal } : {}),
       ]);
+      if (signal?.aborted) return;
       setMatchingScholarships(scholarshipsRes.scholarships || []);
       setMyScholarshipHistory(historyRes.applications || []);
     } catch (err) {
+      if (err?.name === 'AbortError' || signal?.aborted) return;
       setError(err.message || 'Failed to load scholarship data');
     } finally {
-      setLoadingScholarships(false);
-      setLoadingScholarshipHistory(false);
+      if (!signal?.aborted) {
+        setLoadingScholarships(false);
+        setLoadingScholarshipHistory(false);
+      }
     }
   }, [annualIncome]);
 
   useEffect(() => {
-    fetchPlacementData();
-    fetchScholarshipData();
+    const controller = new AbortController();
+    fetchPlacementData(controller.signal);
+    fetchScholarshipData(controller.signal);
+    return () => controller.abort();
   }, [fetchPlacementData, fetchScholarshipData]);
 
   const handleApplyPlacement = async (e) => {

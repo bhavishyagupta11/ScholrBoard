@@ -58,7 +58,7 @@ const clearUserCache = () => {
 
 export function AuthProvider({ children }) {
   const [user, setUser]             = useState(() => (getToken() ? getCachedUser() : null));
-  const [loading, setLoading]       = useState(true);
+  const [loading, setLoading]       = useState(() => Boolean(getToken()));
   const [role, setRole] = useState(localStorage.getItem('role') || null);
   const [error, setError]           = useState(null);
   const [resilientMode, setResilientMode] = useState(false);
@@ -175,8 +175,8 @@ export function AuthProvider({ children }) {
     let cancelled = false;
 
     const fetchMeWithRetry = async () => {
-      const maxRetries = 3;
-      const backoffs = [1000, 2000, 4000];
+      const maxRetries = 2;
+      const backoffs = [400, 800];
       
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
         const timestamp = new Date().toISOString();

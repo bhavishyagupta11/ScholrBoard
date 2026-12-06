@@ -422,6 +422,14 @@ export function computeScoreFreshness(profile, scoreType, evalDate = new Date())
       if (oldestAgeDays <= 30) return 'Aging';
       return 'Stale';
     }
+
+    const hasLinkedWithUnverifiedSync =
+      (profile.codingStats?.profiles?.github && syncStates.github?.syncStatus && syncStates.github.syncStatus !== 'NOT_CONNECTED') ||
+      (profile.codingStats?.profiles?.leetcode && syncStates.leetcode?.syncStatus && syncStates.leetcode.syncStatus !== 'NOT_CONNECTED') ||
+      (profile.codingStats?.profiles?.codeforces && syncStates.codeforces?.syncStatus && syncStates.codeforces.syncStatus !== 'NOT_CONNECTED');
+    if (hasLinkedWithUnverifiedSync) {
+      return 'Stale';
+    }
   }
 
   const scoreMetaPath = scoreType === 'developer' ? 'developerScoreMeta' : 'placementReadinessMeta';
@@ -535,6 +543,9 @@ export async function persistScoreCalculation({
       [`${scoreMetaPath}.activeMilestoneEventId`]: null,
       ...(scoreType === 'developer' ? {
         developerScore: result.score,
+        githubScore: result.githubScore ?? profile.githubScore ?? 0,
+        dsaScore: result.dsaScore ?? profile.dsaScore ?? 0,
+        cpScore: result.cpScore ?? profile.cpScore ?? 0,
         developerScoreVersion: result.score !== null ? (result.developerScoreVersion || 3) : null,
         scoringFormulaVersion: result.score !== null ? (result.developerMethodologyVersion || 'v3.0.0') : null,
         [`${scoreMetaPath}.developerMethodologyVersion`]: result.score !== null ? (result.developerMethodologyVersion || 'v3.0.0') : null,
@@ -724,6 +735,9 @@ export async function persistScoreCalculation({
           [`${scoreMetaPath}.activeMilestoneEventId`]: null,
           ...(scoreType === 'developer' ? {
             developerScore: result.score,
+            githubScore: result.githubScore ?? profile.githubScore ?? 0,
+            dsaScore: result.dsaScore ?? profile.dsaScore ?? 0,
+            cpScore: result.cpScore ?? profile.cpScore ?? 0,
             developerScoreVersion: result.score !== null ? (result.developerScoreVersion || 3) : null,
             scoringFormulaVersion: result.score !== null ? (result.developerMethodologyVersion || 'v3.0.0') : null,
             [`${scoreMetaPath}.developerMethodologyVersion`]: result.score !== null ? (result.developerMethodologyVersion || 'v3.0.0') : null,
