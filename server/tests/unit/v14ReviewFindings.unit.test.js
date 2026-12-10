@@ -35,6 +35,7 @@ import {
   sanitizeApiBody,
   formatApiFailure,
   isProfileFieldVerified,
+  assertGithubSyncedProfile,
 } from '../../../testing/scripts/verify-staging-acceptance.mjs';
 import { resolveSyncErrorStatus } from '../../controllers/developerSyncController.js';
 import { fetchGithubMetrics } from '../../services/providers/githubProvider.js';
@@ -242,9 +243,22 @@ describe('V14 Code-Review Findings A–H Verification', () => {
 
   it('Finding 7E: check-sensitive-files.py detects real credential patterns without false positives', () => {
     const pyScript = path.join(repoRoot, 'testing/scripts/check-sensitive-files.py');
-    const pythonCmd = fs.existsSync('C:\\Users\\Sbhav\\anaconda3\\python.exe')
-      ? 'C:\\Users\\Sbhav\\anaconda3\\python.exe'
-      : 'python';
+    const pythonCandidates = [
+      process.env.PYTHON ? [process.env.PYTHON, []] : null,
+      ['python3', []],
+      ['python', []],
+      ['py', ['-3']],
+    ].filter(Boolean);
+    const chosen = pythonCandidates.find(([cmd, prefixArgs]) => {
+      try {
+        execFileSync(cmd, [...prefixArgs, '--version'], { stdio: 'ignore' });
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    assert.ok(chosen, 'Expected a working Python interpreter on PATH');
+    const [pythonCmd, prefixArgs] = chosen;
     const probe = [
       'import importlib.util',
       `spec = importlib.util.spec_from_file_location("csf", r"${pyScript}")`,
@@ -261,7 +275,7 @@ describe('V14 Code-Review Findings A–H Verification', () => {
       'assert mod.find_credential_categories(b"https://example.org/docs?q=safe") == []',
       'print("PY_SCANNER_OK")',
     ].join('\n');
-    const out = execFileSync(pythonCmd, ['-c', probe], { encoding: 'utf8' });
+    const out = execFileSync(pythonCmd, [...prefixArgs, '-c', probe], { encoding: 'utf8' });
     assert.ok(out.includes('PY_SCANNER_OK'));
   });
 
@@ -1200,5 +1214,52 @@ describe('V14 Code-Review Findings A–H Verification', () => {
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  it('Staging acceptance assertGithubSyncedProfile accepts SYNCED snapshots and rejects PARTIAL with redacted request failure details', () => {
+    const synced = assertGithubSyncedProfile(
+      {
+        developerScore: 24,
+        githubScore: 24,
+        scoreBreakdown: { githubWeight: 0.55 },
+        codingStats: { rawMetrics: { github: { calendarAvailable: true, prSearchAvailable: true } } },
+        platformSyncStates: { github: { syncStatus: 'SYNCED', lastSuccessfulSync: new Date().toISOString() } },
+      },
+      { syncStatus: 'SYNCED', partial: false },
+      'rndr-gh-synced'
+    );
+    assert.equal(synced.syncStatus, 'SYNCED');
+    assert.equal(synced.githubWeight, 0.55);
+
+    const samplePat = `${'ghp'}_secret123456`;
+    assert.throws(
+      () => assertGithubSyncedProfile(
+        {
+          developerScore: 18,
+          scoreBreakdown: { githubWeight: 0.3 },
+          codingStats: {
+            rawMetrics: {
+              github: {
+                calendarAvailable: false,
+                prSearchAvailable: false,
+                calendarError: `GraphQL permissions insufficient with ${samplePat}`,
+                prsError: 'GITHUB_TOKEN missing scope read:user',
+                errorCode: 'INSUFFICIENT_PERMISSIONS',
+              },
+            },
+          },
+          platformSyncStates: { github: { syncStatus: 'PARTIAL', errorCode: 'INSUFFICIENT_PERMISSIONS' } },
+        },
+        { syncStatus: 'PARTIAL', partial: true },
+        'rndr-gh-partial'
+      ),
+      (err) => (
+        /status=PARTIAL/.test(err.message)
+        && /GraphQL contributionCalendar:.*\[REDACTED_PAT\]/.test(err.message)
+        && /GraphQL\/Search PR & issue analytics:.*server provider authorization/.test(err.message)
+        && !err.message.includes(samplePat)
+        && !err.message.includes('GITHUB_TOKEN')
+      )
+    );
   });
 });

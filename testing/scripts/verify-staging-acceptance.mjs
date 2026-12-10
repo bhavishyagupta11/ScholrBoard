@@ -238,6 +238,57 @@ export function assertMatchingItemEligible(entry, context = 'Matching item') {
   }
 }
 
+export function sanitizeSecretError(msg) {
+  if (!msg) return null;
+  return String(msg)
+    .replace(/GITHUB_TOKEN/gi, 'server provider authorization')
+    .replace(/gh[pousr]_[A-Za-z0-9_]{8,}/g, '[REDACTED_PAT]')
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]');
+}
+
+export function assertGithubSyncedProfile(profile, syncJson = null, requestId = 'none') {
+  const ghState = profile?.platformSyncStates?.github || {};
+  const rawGh = profile?.codingStats?.rawMetrics?.github || {};
+  const breakdown = profile?.scoreBreakdown || {};
+  const syncStatus = (!syncJson?.cooldown && syncJson?.syncStatus) || ghState.syncStatus || 'UNKNOWN';
+  const isSynced = syncStatus === 'SYNCED'
+    && syncJson?.partial !== true
+    && rawGh.calendarAvailable === true
+    && rawGh.prSearchAvailable === true;
+
+  if (!isSynced) {
+    const failingRequests = [];
+    if (rawGh.calendarAvailable !== true || rawGh.calendarError || ghState.calendarSyncError) {
+      failingRequests.push(`GraphQL contributionCalendar: ${sanitizeSecretError(rawGh.calendarError || ghState.calendarSyncError) || 'unavailable'}`);
+    }
+    if (rawGh.prSearchAvailable !== true || rawGh.prsError) {
+      failingRequests.push(`GraphQL/Search PR & issue analytics: ${sanitizeSecretError(rawGh.prsError) || 'unavailable'}`);
+    }
+    if (failingRequests.length === 0) {
+      failingRequests.push(sanitizeSecretError(syncJson?.message || ghState.error || profile?.lastSyncError) || 'unknown provider state');
+    }
+    throw new Error(
+      `GitHub sync did not reach SYNCED (status=${syncStatus}, partial=${Boolean(syncJson?.partial)}, `
+      + `cooldown=${Boolean(syncJson?.cooldown)}, errorCode=${ghState.errorCode || rawGh.errorCode || 'none'}, `
+      + `requestId=${requestId}, details=${failingRequests.join(' | ')})`
+    );
+  }
+
+  assert(!/GITHUB_TOKEN/i.test(JSON.stringify(syncJson || {})), 'Sync response leaked GITHUB_TOKEN string');
+  assert(!/GITHUB_TOKEN/i.test(String(profile?.lastSyncError || ghState.error || '')), 'Profile sync error leaked GITHUB_TOKEN string');
+  assert(Boolean(ghState.lastSuccessfulSync), 'Expected platformSyncStates.github.lastSuccessfulSync to be recorded');
+  assert(Number(breakdown.githubWeight || 0) > 0, `Expected scoreBreakdown.githubWeight > 0, got ${breakdown.githubWeight}`);
+  assert(profile?.developerScore != null && profile.developerScore > 0, `Expected refreshed developerScore > 0, got ${profile?.developerScore}`);
+  return {
+    syncStatus,
+    githubWeight: breakdown.githubWeight,
+    developerScore: profile.developerScore,
+    githubScore: profile.githubScore ?? 0,
+    calendarAvailable: rawGh.calendarAvailable,
+    prSearchAvailable: rawGh.prSearchAvailable,
+  };
+}
+
 export function assertScholarshipMatchEligible(entry, context = '3.6/4.0 student vs 3.4/4.0 threshold') {
   assertMatchingItemEligible(entry, context);
 }
@@ -362,8 +413,27 @@ export async function runAcceptance() {
   report.checks.tracks = { count: tracksRes.json.tracks.length, selected: sweTrack.slug };
   logStepPass('2/8', `Tracks verified (${tracksRes.json.tracks.length} tracks, selected ${sweTrack.slug})`);
 
-  // 3. Ensure student has an active staging resume URL + unverified academic profile values
+  // 3. Ensure student has an active staging resume URL, verified SYNCED GitHub + Developer Score, and unverified academic profile baseline
   let profileRes = assertApiStatus(await apiCall(apiBase, '/profile/me', { token: student.token }), 200, 'Fetch student profile failed');
+  let qaGithubHandle = (process.env.QA_GITHUB_USERNAME || profileRes.json?.profile?.codingStats?.profiles?.github || 'octocat').trim();
+  if (!profileRes.json?.profile?.codingStats?.profiles?.github) {
+    assertApiStatus(await apiCall(apiBase, '/coding/link/github', {
+      method: 'POST',
+      token: student.token,
+      body: { username: qaGithubHandle },
+    }), 200, 'Staging QA student GitHub profile link failed');
+  }
+  const ghSyncRes = assertApiStatus(await apiCall(apiBase, '/developer/sync/github', {
+    method: 'POST',
+    token: student.token,
+  }), 200, 'Staging QA student GitHub sync failed');
+  const postSyncProfileRes = assertApiStatus(await apiCall(apiBase, '/profile/me', { token: student.token }), 200, 'Fetch post-sync student profile failed');
+  report.checks.githubSync = {
+    handle: qaGithubHandle,
+    ...assertGithubSyncedProfile(postSyncProfileRes.json?.profile, ghSyncRes.json, ghSyncRes.requestId),
+  };
+  logStepPass('2b/8', `GitHub synced for @${qaGithubHandle} (SYNCED, githubWeight=${report.checks.githubSync.githubWeight}, developerScore=${report.checks.githubSync.developerScore})`);
+
   let resumeUrl = profileRes.json?.profile?.resumeUrl;
   if (!resumeUrl) {
     const pdfBytes = await buildSamplePdfBytes();
@@ -656,6 +726,27 @@ export async function runAcceptance() {
     await page.waitForURL((u) => u.pathname.startsWith('/admin'), { timeout: 25_000 });
     await page.goto(`${frontendUrl}/admin/support`, { waitUntil: 'networkidle' });
     await page.getByRole('heading', { name: /Support Management/i }).waitFor({ state: 'visible', timeout: 15_000 });
+
+    await page.evaluate(() => localStorage.clear());
+    await page.goto(`${frontendUrl}/login/student`, { waitUntil: 'networkidle' });
+    await page.locator('#student-login-email').fill(studentEmail);
+    await page.locator('#student-login-password').fill(studentPass);
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    await page.waitForURL((u) => u.pathname.startsWith('/student'), { timeout: 25_000 });
+    await page.goto(`${frontendUrl}/student/coding`, { waitUntil: 'networkidle' });
+    await page.locator('h1', { hasText: 'Coding Profiles' }).waitFor({ state: 'visible', timeout: 15_000 });
+    const ghCard = page.locator('.card').filter({ hasText: 'GitHub' }).first();
+    await ghCard.getByText(`@${qaGithubHandle}`, { exact: false }).waitFor({ state: 'visible', timeout: 10_000 });
+    await ghCard.getByText('Synced', { exact: true }).waitFor({ state: 'visible', timeout: 10_000 });
+
+    await page.goto(`${frontendUrl}/student/developer`, { waitUntil: 'networkidle' });
+    await page.locator('h1', { hasText: 'Developer Dashboard' }).waitFor({ state: 'visible', timeout: 15_000 });
+    const devText = await page.locator('body').innerText();
+    assert(!/GITHUB_TOKEN/i.test(devText), 'Developer Dashboard leaked GITHUB_TOKEN');
+    assert(!devText.includes('Partial Synchronization Notice'), 'Developer Dashboard unexpectedly showed Partial Synchronization Notice after SYNCED');
+    assert(devText.includes(String(report.checks.githubSync.developerScore)), `Developer Dashboard missing refreshed score ${report.checks.githubSync.developerScore}`);
+    assert(devText.includes('Last full sync:'), 'Developer Dashboard missing Last full sync timestamp');
+    assert(/GitHub:\s*[1-9]\d*%/.test(devText), 'Developer Dashboard missing non-zero GitHub weight percentage');
     return { sawStagingApi: sawStg, sawProdApi: sawPrd, uiErrors: errors, uiApiFailures: apiFailures };
   });
   assert(
@@ -663,7 +754,8 @@ export async function runAcceptance() {
     `UI portal check failed (staging=${sawStagingApi}, prod=${sawProdApi}, pageErrors=${uiErrors.length}, apiFailures=${JSON.stringify(uiApiFailures)})`
   );
   report.checks.facultyAdminPortalUi = 'PASS';
-  logStepPass('7/8', 'Faculty & Admin portal UI -> staging API with 0 prod calls and 0 errors');
+  report.checks.studentGithubDeveloperUi = 'PASS';
+  logStepPass('7/8', 'Faculty, Admin & Student (Coding/Developer Score) UI -> staging API with 0 prod calls and 0 errors');
 
   // 8. Allowlisted student password-reset delivery & optional browser reset-link consumption
   const triggerReset = process.argv.includes('--trigger-reset') || process.argv.includes('--interactive-reset');
