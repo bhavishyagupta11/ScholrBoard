@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { loginViaUI, loadTestUsers } from '../helpers/auth.js';
+import { createHiddenInputParser, consumeHiddenInputChunk, extractResetToken } from '../scripts/verify-staging-acceptance.mjs';
 
 const API_BASE = process.env.E2E_API_URL || 'http://localhost:5000/api';
 
@@ -191,5 +192,22 @@ test.describe('V14 Navigation Responsiveness, Fault Isolation & Developer Sync R
     await page.goto('/student/coding');
     await expect(page.locator('h1', { hasText: 'Coding Profiles' })).toBeVisible();
     await expect(page.getByText('Partial').first()).toBeVisible();
+  });
+
+  test('ResetPasswordPage rejects malformed tokens with HTTP 400 and clean bracketed-paste parsing recovers gracefully', async ({ page }) => {
+    await page.goto('/reset-password?token=malformed_bad_token_123');
+    await page.locator('#new-password').fill('ResetCheck#2026!');
+    await page.locator('#confirm-new-password').fill('ResetCheck#2026!');
+    const resetRespPromise = page.waitForResponse((r) => r.url().endsWith('/api/auth/reset-password') && r.request().method() === 'POST');
+    await page.getByRole('button', { name: 'Reset Password' }).click();
+    const resetResp = await resetRespPromise;
+    expect(resetResp.status()).toBe(400);
+    await expect(page.getByText('This password reset link is invalid or has expired.')).toBeVisible();
+
+    const syntheticHex = 'c0ffee12'.repeat(8);
+    const parser = createHiddenInputParser();
+    consumeHiddenInputChunk(parser, `\u001b[200~https://scholr-board-staging.vercel.app/reset-password?token=${syntheticHex}\u001b[201~\r`);
+    const cleaned = extractResetToken(parser.value);
+    expect(cleaned).toBe(syntheticHex);
   });
 });

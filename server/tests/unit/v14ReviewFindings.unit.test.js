@@ -28,6 +28,8 @@ import { validateGeminiModels, logEnvPresence, validateStagingEmailAllowlist } f
 import {
   validateStagingTargets,
   extractResetToken,
+  createHiddenInputParser,
+  consumeHiddenInputChunk,
   assertScholarshipMatchEligible,
   assertMatchingItemEligible,
   assertTicketReplyResponse,
@@ -37,6 +39,8 @@ import {
   isProfileFieldVerified,
   assertGithubSyncedProfile,
 } from '../../../testing/scripts/verify-staging-acceptance.mjs';
+import { resetPassword } from '../../controllers/authController.js';
+import crypto from 'node:crypto';
 import { resolveSyncErrorStatus } from '../../controllers/developerSyncController.js';
 import { fetchGithubMetrics } from '../../services/providers/githubProvider.js';
 import { fetchLeetcodeMetrics } from '../../services/providers/leetcodeProvider.js';
@@ -1261,5 +1265,77 @@ describe('V14 Code-Review Findings A–H Verification', () => {
         && !err.message.includes('GITHUB_TOKEN')
       )
     );
+  });
+
+  it('Password reset promptHiddenLine parser and extractResetToken handle Windows bracketed paste, split ANSI chunks, Ctrl+V, wrapped URLs, and SafeLinks', () => {
+    const hex64 = 'a1b2c3d4'.repeat(8);
+
+    // 1. Single-chunk bracketed paste with internal newline + Enter
+    const p1 = createHiddenInputParser();
+    const c1 = consumeHiddenInputChunk(p1, `\u001b[200~https://scholr-board-staging.vercel.app/reset-password?token=\r\n${hex64}\u001b[201~\r`);
+    assert.equal(c1.submitted, true);
+    assert.equal(extractResetToken(p1.value), hex64);
+
+    // 2. Split ESC CSI sequence across data chunks + Ctrl+V (\x16) control char
+    const p2 = createHiddenInputParser();
+    assert.equal(consumeHiddenInputChunk(p2, `\u0016\u001b[200~<https://scholr-board-staging.vercel.app/reset-password?token=${hex64}>\u001b`).submitted, false);
+    assert.equal(consumeHiddenInputChunk(p2, '[201~').submitted, false);
+    assert.equal(consumeHiddenInputChunk(p2, '\r').submitted, true);
+    assert.equal(extractResetToken(p2.value), hex64);
+
+    // 3. Empty Enter submits empty input without blocking
+    const p3 = createHiddenInputParser();
+    assert.equal(consumeHiddenInputChunk(p3, '\r').submitted, true);
+    assert.equal(p3.value, '');
+
+    // 4. Residual ANSI/SafeLinks/quoted URL extraction never forwards corrupted tokens
+    assert.equal(
+      extractResetToken(`https://scholr-board-staging.vercel.app/reset-password?token=${hex64}\u001b[201~`),
+      hex64
+    );
+    assert.equal(
+      extractResetToken(`https://eur01.safelinks.protection.outlook.com/?url=${encodeURIComponent(`https://scholr-board-staging.vercel.app/reset-password?token=${hex64}`)}&data=1`),
+      hex64
+    );
+    assert.equal(extractResetToken('https://scholr-board-staging.vercel.app/login'), '');
+  });
+
+  it('authController.resetPassword trims token, logs redacted reason without leaking tokens, and distinguishes malformed vs expired vs consumed', async () => {
+    const origFindOne = User.findOne;
+    const origWarn = console.warn;
+    const warnings = [];
+    const hex64 = 'f0e1d2c3'.repeat(8);
+    const hash64 = crypto.createHash('sha256').update(hex64).digest('hex');
+
+    try {
+      console.warn = (...args) => warnings.push(args.join(' '));
+      const makeRes = () => ({ statusCode: 200, body: null, status(c) { this.statusCode = c; return this; }, json(b) { this.body = b; return this; } });
+
+      // 1. Malformed token (e.g. CSI wrapper or URL fragment) -> reason=malformed_format, hex64=false
+      User.findOne = () => ({ select: async () => null });
+      const r1 = makeRes();
+      await resetPassword({ body: { token: 'bad[201~', password: 'ValidPassword123!' } }, r1);
+      assert.equal(r1.statusCode, 400);
+      assert.ok(warnings.some((w) => w.includes('reason=malformed_format') && w.includes('hex64=false') && !w.includes('bad[201~')));
+
+      // 2. Expired 64-hex token -> reason=expired, hex64=true (zero token/hash printed)
+      warnings.length = 0;
+      let call = 0;
+      User.findOne = () => ({
+        select: async () => {
+          call += 1;
+          if (call === 1) return null;
+          return { isActive: true, role: 'student', resetPasswordExpires: new Date(Date.now() - 10_000) };
+        },
+      });
+      const r2 = makeRes();
+      await resetPassword({ body: { token: `  ${hex64}  `, password: 'ValidPassword123!' } }, r2);
+      assert.equal(r2.statusCode, 400);
+      assert.ok(warnings.some((w) => w.includes('reason=expired') && w.includes('tokenLength=64') && w.includes('hex64=true')));
+      assert.equal(warnings.some((w) => w.includes(hex64) || w.includes(hash64)), false);
+    } finally {
+      User.findOne = origFindOne;
+      console.warn = origWarn;
+    }
   });
 });

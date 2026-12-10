@@ -28,8 +28,16 @@ import applicationRoutes from '../../routes/applications.js';
 import opportunityRoutes from '../../routes/opportunities.js';
 import profileRoutes from '../../routes/profile.js';
 import scholarshipRoutes from '../../routes/scholarships.js';
+import authRoutes from '../../routes/auth.js';
+import crypto from 'node:crypto';
 import { documentBufferCache } from '../../utils/documentBufferCache.js';
-import { prepareUnverifiedAcademicState, isProfileFieldVerified } from '../../../testing/scripts/verify-staging-acceptance.mjs';
+import {
+  prepareUnverifiedAcademicState,
+  isProfileFieldVerified,
+  createHiddenInputParser,
+  consumeHiddenInputChunk,
+  extractResetToken,
+} from '../../../testing/scripts/verify-staging-acceptance.mjs';
 
 const makeRes = () => {
   const out = { statusCode: 200, body: null };
@@ -854,6 +862,112 @@ describe('V14 Stabilization Integration Suite (Replica Set Transactions)', () =>
       await Profile.deleteOne({ userId: otherStudent._id });
       if (prevJwt !== undefined) process.env.JWT_SECRET = prevJwt;
       else delete process.env.JWT_SECRET;
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it('Password reset flow rejects corrupted CSI tokens with diagnostics, resets via clean extracted token, blocks reuse, and restores original password', async () => {
+    const app = express();
+    app.use(express.json());
+    app.use('/api/auth', authRoutes);
+    const server = await new Promise((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const baseUrl = `http://127.0.0.1:${server.address().port}/api`;
+    const prevJwt = process.env.JWT_SECRET;
+    const prevResend = process.env.RESEND_API_KEY;
+    const prevAllowlist = process.env.EMAIL_ALLOWED_RECIPIENTS;
+    process.env.JWT_SECRET = process.env.JWT_SECRET || 'v14_integration_reset_secret_1234567890';
+    delete process.env.RESEND_API_KEY;
+    delete process.env.EMAIL_ALLOWED_RECIPIENTS;
+
+    const testEmail = `v14.reset.int.${Date.now()}@example.test`;
+    const expectedPass = 'ExpectedQaPass#2026!';
+    const tempRotatedPass = `QaReset#${Date.now()}x!`;
+    let createdUser = null;
+
+    const callAuth = async (pathname, body) => {
+      const res = await fetch(`${baseUrl}/auth${pathname}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      return { status: res.status, json: await res.json().catch(() => ({})) };
+    };
+
+    try {
+      createdUser = await User.create({
+        name: 'Reset Flow Student',
+        email: testEmail,
+        password: expectedPass,
+        role: 'student',
+        studentId: `RST-${Date.now()}`,
+        department: 'CSE',
+        semester: 6,
+        verified: true,
+        isActive: true,
+      });
+
+      // 1. Trigger forgot-password -> creates 64-hex hashed resetPasswordToken in Mongo
+      const fp1 = await callAuth('/forgot-password', { email: testEmail, portalRole: 'student' });
+      assert.equal(fp1.status, 200);
+      const afterFp1 = await User.findById(createdUser._id).select('+resetPasswordToken +resetPasswordExpires');
+      assert.match(afterFp1.resetPasswordToken || '', /^[0-9a-f]{64}$/);
+      assert.ok(afterFp1.resetPasswordExpires > new Date());
+
+      // Set known synthetic raw token for HTTP verification while keeping hashing contract identical
+      const rawToken1 = crypto.randomBytes(32).toString('hex');
+      const hashToken1 = crypto.createHash('sha256').update(rawToken1).digest('hex');
+      await User.findByIdAndUpdate(createdUser._id, {
+        $set: { resetPasswordToken: hashToken1, resetPasswordExpires: new Date(Date.now() + 15 * 60_000) },
+      });
+
+      // 2. Submitting an uncleaned bracketed-paste token fails HTTP 400 safely
+      const dirtyAttempt = await callAuth('/reset-password', { token: `${rawToken1}[201~`, password: tempRotatedPass });
+      assert.equal(dirtyAttempt.status, 400);
+
+      // 3. Parsing bracketed-paste URL via runner parser extracts clean 64-hex token and resets password -> 200
+      const parser = createHiddenInputParser();
+      consumeHiddenInputChunk(parser, `\u001b[200~https://scholr-board-staging.vercel.app/reset-password?token=\r\n${rawToken1}\u001b[201~\r`);
+      const extracted1 = extractResetToken(parser.value);
+      assert.equal(extracted1, rawToken1);
+
+      const okReset1 = await callAuth('/reset-password', { token: extracted1, password: tempRotatedPass });
+      assert.equal(okReset1.status, 200);
+      assert.equal(okReset1.json.success, true);
+
+      // 4. Old password rejected (401), new password accepted (200), token reuse rejected (400)
+      const oldRejected = await callAuth('/login', { email: testEmail, password: expectedPass, portalRole: 'student' });
+      assert.equal(oldRejected.status, 401);
+      const newAccepted = await callAuth('/login', { email: testEmail, password: tempRotatedPass, portalRole: 'student' });
+      assert.equal(newAccepted.status, 200);
+      assert.ok(Boolean(newAccepted.json.token));
+      const reuse1 = await callAuth('/reset-password', { token: extracted1, password: 'AnotherPassword123!' });
+      assert.equal(reuse1.status, 400);
+
+      // 5. Supported restoration via second forgot-password -> reset-password -> verify temp 401 & expected 200
+      const fp2 = await callAuth('/forgot-password', { email: testEmail, portalRole: 'student' });
+      assert.equal(fp2.status, 200);
+      const rawToken2 = crypto.randomBytes(32).toString('hex');
+      const hashToken2 = crypto.createHash('sha256').update(rawToken2).digest('hex');
+      await User.findByIdAndUpdate(createdUser._id, {
+        $set: { resetPasswordToken: hashToken2, resetPasswordExpires: new Date(Date.now() + 15 * 60_000) },
+      });
+
+      const okRestore = await callAuth('/reset-password', { token: rawToken2, password: expectedPass });
+      assert.equal(okRestore.status, 200);
+      const tempRejected = await callAuth('/login', { email: testEmail, password: tempRotatedPass, portalRole: 'student' });
+      assert.equal(tempRejected.status, 401);
+      const restoredAccepted = await callAuth('/login', { email: testEmail, password: expectedPass, portalRole: 'student' });
+      assert.equal(restoredAccepted.status, 200);
+      const reuseRestore = await callAuth('/reset-password', { token: rawToken2, password: 'YetAnotherPassword123!' });
+      assert.equal(reuseRestore.status, 400);
+    } finally {
+      if (createdUser?._id) await User.deleteOne({ _id: createdUser._id });
+      if (prevJwt !== undefined) process.env.JWT_SECRET = prevJwt;
+      else delete process.env.JWT_SECRET;
+      if (prevResend !== undefined) process.env.RESEND_API_KEY = prevResend;
+      if (prevAllowlist !== undefined) process.env.EMAIL_ALLOWED_RECIPIENTS = prevAllowlist;
       await new Promise((resolve) => server.close(resolve));
     }
   });

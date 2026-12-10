@@ -214,14 +214,52 @@ async function buildSamplePdfBytes() {
   return Buffer.from(body, 'utf8');
 }
 
-export function extractResetToken(rawInput) {
-  const value = String(rawInput || '').trim();
-  if (!value) return '';
+export function stripTerminalControlSequences(rawInput) {
+  return String(rawInput || '')
+    .replace(/\u001b\[200~/g, '')
+    .replace(/\u001b\[201~/g, '')
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
+    .replace(/\[200~/g, '')
+    .replace(/\[201~/g, '')
+    .replace(/[\u0000-\u0009\u000b-\u000c\u000e-\u001f\u007f]/g, '');
+}
+
+export function extractResetToken(rawInput, depth = 0) {
+  if (depth > 3) return '';
+  const cleaned = stripTerminalControlSequences(rawInput).trim();
+  if (!cleaned) return '';
+
+  // Unwrap URL wrapped inside <...>, quotes, or surrounding email text
+  const urlMatch = cleaned.match(/https?:\/\/[^\s<>"')]+/i);
+  const candidate = (urlMatch ? urlMatch[0] : cleaned).replace(/[\s\r\n]+/g, '');
+
   try {
-    const parsed = new URL(value);
-    return parsed.searchParams.get('token')?.trim() || '';
+    const parsed = new URL(candidate);
+    const direct = parsed.searchParams.get('token')?.trim();
+    if (direct) return direct;
+    for (const param of ['url', 'u', 'target', 'redirect', 'dest', 'q']) {
+      const nested = parsed.searchParams.get(param);
+      if (nested) {
+        const extracted = extractResetToken(nested, depth + 1);
+        if (extracted) return extracted;
+      }
+    }
+    return '';
   } catch {
-    return value;
+    const paramMatch = cleaned.match(/(?:^|[?&#;\s])token(?:=|%3D)\s*([0-9a-fA-F]{64}|[^\s&#<>"'\]\\]+)/i);
+    if (paramMatch?.[1]) {
+      return paramMatch[1].trim();
+    }
+    const hexMatch = cleaned.match(/\b([0-9a-fA-F]{64})\b/);
+    if (hexMatch?.[1]) {
+      return hexMatch[1];
+    }
+    // Preserve unit-test non-URL short raw token fallback (e.g. 'rawtoken99') if free of URL fragments
+    if (!/[/?&=:<>\s]/.test(cleaned)) {
+      return cleaned;
+    }
+    return '';
   }
 }
 
@@ -293,13 +331,80 @@ export function assertScholarshipMatchEligible(entry, context = '3.6/4.0 student
   assertMatchingItemEligible(entry, context);
 }
 
+export function createHiddenInputParser() {
+  return {
+    value: '',
+    pendingEscape: '',
+    inBracketedPaste: false,
+  };
+}
+
+export function consumeHiddenInputChunk(state, chunk) {
+  const combined = `${state.pendingEscape}${String(chunk || '')}`;
+  state.pendingEscape = '';
+  let submitted = false;
+
+  for (let i = 0; i < combined.length; i += 1) {
+    const ch = combined[i];
+    if (ch === '\u0003') {
+      return { submitted: false, aborted: true };
+    }
+    if (ch === '\u001b') {
+      const rest = combined.slice(i);
+      const csiMatch = rest.match(/^\u001b\[[0-9;?]*[ -/]*[@-~]/);
+      if (csiMatch) {
+        if (csiMatch[0] === '\u001b[200~') state.inBracketedPaste = true;
+        if (csiMatch[0] === '\u001b[201~') state.inBracketedPaste = false;
+        i += csiMatch[0].length - 1;
+        continue;
+      }
+      const oscMatch = rest.match(/^\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/);
+      if (oscMatch) {
+        i += oscMatch[0].length - 1;
+        continue;
+      }
+      if (/^\u001b(?:\[[0-9;?]*[ -/]*|\][^\u0007\u001b]*)?$/.test(rest)) {
+        state.pendingEscape = rest;
+        break;
+      }
+      continue;
+    }
+    if (ch === '\u0004') {
+      submitted = true;
+      break;
+    }
+    if (ch === '\r' || ch === '\n') {
+      if (state.inBracketedPaste) {
+        continue;
+      }
+      const remainingPrintable = stripTerminalControlSequences(combined.slice(i + 1)).trim();
+      if (remainingPrintable.length > 0) {
+        continue;
+      }
+      submitted = true;
+      break;
+    }
+    if (ch === '\u007f' || ch === '\b') {
+      state.value = state.value.slice(0, -1);
+      continue;
+    }
+    const code = ch.charCodeAt(0);
+    if (code < 0x20) {
+      continue;
+    }
+    state.value += ch;
+  }
+
+  return { submitted, aborted: false };
+}
+
 async function promptHiddenLine(questionText) {
   if (!process.stdin.isTTY) return '';
   process.stdout.write(questionText);
   return await new Promise((resolve) => {
     const stdin = process.stdin;
     const wasRaw = Boolean(stdin.isRaw);
-    let value = '';
+    const parserState = createHiddenInputParser();
     let settled = false;
     stdin.setRawMode?.(true);
     stdin.resume();
@@ -310,26 +415,19 @@ async function promptHiddenLine(questionText) {
       stdin.removeListener('data', onData);
     };
     const onData = (chunk) => {
-      for (const ch of String(chunk)) {
-        if (settled) return;
-        if (ch === '\r' || ch === '\n' || ch === '\u0004') {
-          settled = true;
-          cleanup();
-          process.stdout.write('\n');
-          resolve(value.trim());
-          return;
-        }
-        if (ch === '\u0003') {
-          settled = true;
-          cleanup();
-          process.stdout.write('\n');
-          process.exit(130);
-        }
-        if (ch === '\u007f' || ch === '\b') {
-          value = value.slice(0, -1);
-        } else {
-          value += ch;
-        }
+      if (settled) return;
+      const { submitted, aborted } = consumeHiddenInputChunk(parserState, chunk);
+      if (aborted) {
+        settled = true;
+        cleanup();
+        process.stdout.write('\n');
+        process.exit(130);
+      }
+      if (submitted) {
+        settled = true;
+        cleanup();
+        process.stdout.write('\n');
+        resolve(parserState.value.trim());
       }
     };
     stdin.on('data', onData);
@@ -373,7 +471,190 @@ async function openStagingUiSession(chromium, frontendUrl, apiBase, runUiFlow) {
   throw lastErr;
 }
 
+export async function consumeResetLinkInBrowser({
+  chromium,
+  frontendUrl,
+  apiBase,
+  resetToken,
+  newPassword,
+}) {
+  return await openStagingUiSession(chromium, frontendUrl, apiBase, async (browser) => {
+    const pageErrors = [];
+    const sawProd = [];
+    const page = await browser.newPage();
+    page.on('pageerror', (e) => pageErrors.push(e.message));
+    page.on('request', (req) => {
+      const host = new URL(req.url()).hostname;
+      if (PROD_HOSTS.has(host)) sawProd.push(host);
+    });
+    await page.goto(`${frontendUrl}/reset-password?token=${encodeURIComponent(resetToken)}`, { waitUntil: 'networkidle' });
+    await page.locator('#new-password').fill(newPassword);
+    await page.locator('#confirm-new-password').fill(newPassword);
+    const resetRespPromise = page.waitForResponse(
+      (r) => r.url().endsWith('/api/auth/reset-password') && r.request().method() === 'POST',
+      { timeout: 30_000 }
+    );
+    await page.getByRole('button', { name: 'Reset Password' }).click();
+    const resetResp = await resetRespPromise;
+    const reqId = resetResp.headers()['rndr-id'] || resetResp.headers()['x-request-id'] || 'none';
+    const respJson = await resetResp.json().catch(() => null);
+    if (resetResp.status() !== 200) {
+      const safe = sanitizeApiBody(respJson);
+      throw new Error(
+        `Browser /reset-password API returned HTTP ${resetResp.status()} (requestId=${reqId}, `
+        + `code=${safe.code || 'none'}, message=${JSON.stringify(safe.message)}, `
+        + `tokenLength=${resetToken.length}, hex64=${/^[0-9a-f]{64}$/i.test(resetToken)})`
+      );
+    }
+    await page.getByText('Password reset successful').waitFor({ state: 'visible', timeout: 15_000 });
+    assert(sawProd.length === 0, `Reset flow unexpectedly called production host(s): ${sawProd.join(', ')}`);
+    assert(pageErrors.length === 0, `Reset page emitted JS errors: ${pageErrors.join('; ')}`);
+    return { requestId: reqId };
+  });
+}
+
+export async function runPasswordResetAcceptance({
+  apiBase,
+  frontendUrl,
+  chromium,
+  studentEmail,
+  expectedPassword,
+  triggerReset,
+  interactiveReset,
+  restorePassword = true,
+  rotatedPassword = `QaReset#${Date.now()}x!`,
+  getFirstInputFn = null,
+  getRestoreInputFn = null,
+  ts = Date.now(),
+}) {
+  const result = {
+    allowlistedForgotPasswordTrigger: null,
+    passwordRecoveryConsumption: null,
+    passwordRestoredToExpected: null,
+  };
+
+  if (triggerReset) {
+    const fpRes = await apiCall(apiBase, '/auth/forgot-password', {
+      method: 'POST',
+      body: { email: studentEmail, portalRole: 'student' },
+    });
+    assertApiStatus(fpRes, 200, 'Allowlisted student forgot-password trigger failed');
+    result.allowlistedForgotPasswordTrigger = 'PASS';
+    logStepPass('8a/8', 'Allowlisted student forgot-password request accepted (HTTP 200)');
+  }
+
+  let resetInput = (process.env.QA_RESET_LINK_OR_TOKEN || '').trim();
+  if (!resetInput && typeof getFirstInputFn === 'function') {
+    resetInput = String(await getFirstInputFn() || '').trim();
+  } else if (!resetInput && interactiveReset) {
+    resetInput = await promptHiddenLine('\nStaging password-reset email #1 sent. Open the newest email (if threaded in Gmail, scroll to the bottom message), discard older links, and paste its reset URL or token (input hidden, Enter to skip): ');
+  }
+
+  const resetToken = extractResetToken(resetInput);
+  if (resetInput) {
+    const hex64 = /^[0-9a-f]{64}$/i.test(resetToken);
+    console.log(`[INFO] Reset input parsed safely (rawLen=${resetInput.length}, extractedLen=${resetToken.length}, hex64=${hex64})`);
+    if (!resetToken) {
+      throw new Error(`Unable to parse a valid reset token from hidden input (rawLen=${resetInput.length}). Copy the full reset URL or 64-character hex token cleanly.`);
+    }
+  }
+
+  if (!resetToken) {
+    if (triggerReset) {
+      result.passwordRecoveryConsumption = 'PENDING_INBOX_TOKEN';
+    }
+    return result;
+  }
+
+  await consumeResetLinkInBrowser({
+    chromium,
+    frontendUrl,
+    apiBase,
+    resetToken,
+    newPassword: rotatedPassword,
+  });
+
+  const oldLogin = await apiCall(apiBase, '/auth/login', {
+    method: 'POST',
+    body: { email: studentEmail, password: expectedPassword, portalRole: 'student' },
+  });
+  assertApiStatus(oldLogin, 401, 'Old password rejection check failed after reset');
+
+  const newLogin = await loginRole(apiBase, studentEmail, rotatedPassword, 'student');
+  assert(Boolean(newLogin.token), 'Expected new rotated password login to succeed');
+
+  const reuseRes = await apiCall(apiBase, '/auth/reset-password', {
+    method: 'POST',
+    body: { token: resetToken, password: `Another#${ts}!` },
+  });
+  assertApiStatus(reuseRes, 400, 'Consumed reset token reuse check failed');
+
+  result.passwordRecoveryConsumption = 'PASS';
+  logStepPass('8b/8', 'Inbox reset-link consumption, old-password 401, new-password login, and single-use reuse 400');
+
+  if (restorePassword) {
+    const fpRestore = await apiCall(apiBase, '/auth/forgot-password', {
+      method: 'POST',
+      body: { email: studentEmail, portalRole: 'student' },
+    });
+    assertApiStatus(fpRestore, 200, 'Restore forgot-password trigger failed');
+
+    let restoreInput = (process.env.QA_RESTORE_LINK_OR_TOKEN || '').trim();
+    if (!restoreInput && typeof getRestoreInputFn === 'function') {
+      restoreInput = String(await getRestoreInputFn() || '').trim();
+    } else if (!restoreInput && interactiveReset) {
+      restoreInput = await promptHiddenLine('\nRestore password-reset email #2 sent. Open the newest email (bottom message if threaded in Gmail) and paste its reset URL or token to restore the QA password (input hidden, Enter to skip): ');
+    }
+
+    const restoreToken = extractResetToken(restoreInput);
+    if (restoreInput) {
+      const hex64 = /^[0-9a-f]{64}$/i.test(restoreToken);
+      console.log(`[INFO] Restore input parsed safely (rawLen=${restoreInput.length}, extractedLen=${restoreToken.length}, hex64=${hex64})`);
+      if (!restoreToken) {
+        throw new Error(`Unable to parse a valid restore token from hidden input (rawLen=${restoreInput.length}).`);
+      }
+    }
+
+    if (restoreToken) {
+      await consumeResetLinkInBrowser({
+        chromium,
+        frontendUrl,
+        apiBase,
+        resetToken: restoreToken,
+        newPassword: expectedPassword,
+      });
+
+      const rotatedRejected = await apiCall(apiBase, '/auth/login', {
+        method: 'POST',
+        body: { email: studentEmail, password: rotatedPassword, portalRole: 'student' },
+      });
+      assertApiStatus(rotatedRejected, 401, 'Temporary rotated password should be rejected after restoration');
+
+      const restoredLogin = await loginRole(apiBase, studentEmail, expectedPassword, 'student');
+      assert(Boolean(restoredLogin.token), 'Expected restored QA password login to succeed');
+
+      const reuseRestoreRes = await apiCall(apiBase, '/auth/reset-password', {
+        method: 'POST',
+        body: { token: restoreToken, password: `AnotherRestore#${ts}!` },
+      });
+      assertApiStatus(reuseRestoreRes, 400, 'Consumed restore token reuse check failed');
+
+      result.passwordRestoredToExpected = 'PASS';
+      logStepPass('8c/8', 'Expected QA student password restored through supported flow (temp rejected 401, expected 200, restore token reuse 400)');
+    } else {
+      result.passwordRestoredToExpected = 'PENDING_RESTORE_TOKEN';
+    }
+  }
+
+  return result;
+}
+
 export async function runAcceptance() {
+  const resetOnly = process.argv.includes('--reset-only');
+  const triggerReset = process.argv.includes('--trigger-reset') || process.argv.includes('--interactive-reset') || resetOnly;
+  const interactiveReset = process.argv.includes('--interactive-reset') || (resetOnly && process.stdin.isTTY);
+  const skipRestore = process.argv.includes('--no-restore');
+
   const apiBase = (process.env.SCHOLR_QA_STAGING_API_URL || '').trim();
   const frontendUrl = (process.env.SCHOLR_QA_STAGING_FRONTEND_URL || '').trim();
   validateStagingTargets(apiBase, frontendUrl);
@@ -388,12 +669,38 @@ export async function runAcceptance() {
   const advisorPass = process.env.QA_ADVISOR_PASSWORD || sharedPass;
   const coordinatorPass = process.env.QA_COORDINATOR_PASSWORD || sharedPass;
 
-  for (const [k, v] of Object.entries({ adminEmail, advisorEmail, coordinatorEmail, studentEmail, adminPass, advisorPass, coordinatorPass, studentPass })) {
+  const requiredCreds = resetOnly
+    ? { studentEmail, studentPass }
+    : { adminEmail, advisorEmail, coordinatorEmail, studentEmail, adminPass, advisorPass, coordinatorPass, studentPass };
+  for (const [k, v] of Object.entries(requiredCreds)) {
     if (!v) throw new Error(`Missing required QA acceptance credential env: ${k}`);
   }
 
   const ts = Date.now();
-  const report = { ts, checks: {} };
+  const report = { ts, mode: resetOnly ? 'reset-only' : 'full', checks: {} };
+  const pwUrl = pathToFileURL(path.resolve(process.cwd(), 'testing/node_modules/playwright/index.mjs')).href;
+  const { chromium } = await import(pwUrl);
+
+  if (resetOnly) {
+    await loginRole(apiBase, studentEmail, studentPass, 'student');
+    report.checks.studentBaselineSignIn = 'PASS';
+    logStepPass('reset-precheck', 'Existing QA student baseline credentials verified before rotation');
+
+    const resetResult = await runPasswordResetAcceptance({
+      apiBase,
+      frontendUrl,
+      chromium,
+      studentEmail,
+      expectedPassword: studentPass,
+      triggerReset,
+      interactiveReset,
+      restorePassword: !skipRestore,
+      ts,
+    });
+    Object.assign(report.checks, resetResult);
+    console.log(JSON.stringify(report, null, 2));
+    return;
+  }
 
   // 1. Multi-role logins
   const admin = await loginRole(apiBase, adminEmail, adminPass, 'admin');
@@ -688,8 +995,6 @@ export async function runAcceptance() {
   logStepPass('6/8', 'Support tickets & contact inbox (create 201 -> assign 200 -> reply 201 -> resolve/close 200)');
 
   // 7. Browser UI check on Admin & Faculty portals
-  const pwUrl = pathToFileURL(path.resolve(process.cwd(), 'testing/node_modules/playwright/index.mjs')).href;
-  const { chromium } = await import(pwUrl);
   const { sawStagingApi, sawProdApi, uiErrors, uiApiFailures } = await openStagingUiSession(chromium, frontendUrl, apiBase, async (browser) => {
     const errors = [];
     const apiFailures = [];
@@ -757,52 +1062,21 @@ export async function runAcceptance() {
   report.checks.studentGithubDeveloperUi = 'PASS';
   logStepPass('7/8', 'Faculty, Admin & Student (Coding/Developer Score) UI -> staging API with 0 prod calls and 0 errors');
 
-  // 8. Allowlisted student password-reset delivery & optional browser reset-link consumption
-  const triggerReset = process.argv.includes('--trigger-reset') || process.argv.includes('--interactive-reset');
-  if (triggerReset) {
-    const fpRes = await apiCall(apiBase, '/auth/forgot-password', {
-      method: 'POST',
-      body: { email: studentEmail, portalRole: 'student' },
-    });
-    assertApiStatus(fpRes, 200, 'Allowlisted student forgot-password trigger failed');
-    report.checks.allowlistedForgotPasswordTrigger = 'PASS';
-    logStepPass('8a/8', 'Allowlisted student forgot-password request accepted (HTTP 200)');
-  }
-
-  let resetInput = (process.env.QA_RESET_LINK_OR_TOKEN || '').trim();
-  if (!resetInput && process.argv.includes('--interactive-reset')) {
-    resetInput = await promptHiddenLine('\nStaging password-reset email sent. Paste the reset URL or token from your inbox (input hidden, Enter to skip): ');
-  }
-  const resetToken = extractResetToken(resetInput);
-  if (resetToken) {
-    const rotatedPassword = `QaReset#${ts}x!`;
-    await openStagingUiSession(chromium, frontendUrl, apiBase, async (browser) => {
-      const page = await browser.newPage();
-      await page.goto(`${frontendUrl}/reset-password?token=${encodeURIComponent(resetToken)}`, { waitUntil: 'networkidle' });
-      await page.locator('#new-password').fill(rotatedPassword);
-      await page.locator('#confirm-new-password').fill(rotatedPassword);
-      const resetRespPromise = page.waitForResponse((r) => r.url().endsWith('/api/auth/reset-password') && r.request().method() === 'POST', { timeout: 30_000 });
-      await page.getByRole('button', { name: 'Reset Password' }).click();
-      const resetResp = await resetRespPromise;
-      const reqId = resetResp.headers()['rndr-id'] || resetResp.headers()['x-request-id'] || 'none';
-      assert(resetResp.status() === 200, `Browser /reset-password API returned HTTP ${resetResp.status()} (requestId=${reqId})`);
-      await page.getByText('Password reset successful').waitFor({ state: 'visible', timeout: 15_000 });
-    });
-
-    const oldLogin = await apiCall(apiBase, '/auth/login', { method: 'POST', body: { email: studentEmail, password: studentPass, portalRole: 'student' } });
-    assertApiStatus(oldLogin, 401, 'Old password rejection check failed after reset');
-
-    const newLogin = await loginRole(apiBase, studentEmail, rotatedPassword, 'student');
-    assert(Boolean(newLogin.token), 'Expected new rotated password login to succeed');
-
-    const reuseRes = await apiCall(apiBase, '/auth/reset-password', { method: 'POST', body: { token: resetToken, password: `Another#${ts}!` } });
-    assertApiStatus(reuseRes, 400, 'Consumed reset token reuse check failed');
-
-    report.checks.passwordRecoveryConsumption = 'PASS';
-    report.note = 'Student QA password rotated via reset-link verification; update SCHOLR_QA_STUDENT_PASSWORD or re-seed if preserving original password.';
-    logStepPass('8b/8', 'Inbox reset-link consumption, old-password 401, new-password login, and token-reuse 400');
-  } else if (triggerReset) {
-    report.checks.passwordRecoveryConsumption = 'PENDING_INBOX_TOKEN';
+  // 8. Allowlisted student password-reset delivery & optional browser reset-link consumption (+ restore)
+  const resetResult = await runPasswordResetAcceptance({
+    apiBase,
+    frontendUrl,
+    chromium,
+    studentEmail,
+    expectedPassword: studentPass,
+    triggerReset,
+    interactiveReset,
+    restorePassword: !skipRestore,
+    ts,
+  });
+  Object.assign(report.checks, resetResult);
+  if (resetResult.passwordRecoveryConsumption === 'PASS' && resetResult.passwordRestoredToExpected !== 'PASS') {
+    report.note = 'Student QA password rotated via reset-link verification; update SCHOLR_QA_STUDENT_PASSWORD or complete restore flow to keep original password.';
   }
 
   console.log(JSON.stringify(report, null, 2));
