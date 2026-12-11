@@ -4,7 +4,28 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { validateIntegrationTestDatabaseUri } from '../server/tests/helpers/testDatabaseGuard.js';
-validateIntegrationTestDatabaseUri(process.env.MONGODB_URI_TEST);
+
+const DISCOVERY_OR_TOOL_ARGS = new Set([
+  '--list',
+  'test-server',
+  'clear-cache',
+  'show-report',
+  'merge-reports',
+  'run-test-mcp-server',
+  'init-agents',
+]);
+const isDiscoveryOrTooling = process.argv.some((arg) => DISCOVERY_OR_TOOL_ARGS.has(arg));
+const hasAnyReplicaEnv = Boolean(process.env.SCHOLR_TEST_RUN_ID || process.env.MONGODB_URI_TEST);
+const hasFullReplicaEnv = Boolean(
+  process.env.SCHOLR_TEST_RUN_ID && process.env.MONGODB_URI_TEST && process.env.MONGODB_URI,
+);
+
+// Allow editor test discovery (`--list` / `test-server`) when no run env is active,
+// while blocking direct CLI test execution and rejecting partial/unsafe test DB env vars.
+if (!isDiscoveryOrTooling || hasAnyReplicaEnv) {
+  validateIntegrationTestDatabaseUri(process.env.MONGODB_URI_TEST);
+}
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig({
@@ -31,7 +52,7 @@ export default defineConfig({
   projects: [
     { name: 'chromium', use: { ...devices['Desktop Chrome'] } },
   ],
-  webServer: process.env.CI ? undefined : [
+  webServer: process.env.CI || !hasFullReplicaEnv ? undefined : [
     {
       command: 'npm run server',
       cwd: path.join(__dirname, '../server'),

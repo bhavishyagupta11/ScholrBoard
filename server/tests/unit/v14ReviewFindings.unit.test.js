@@ -1370,4 +1370,92 @@ describe('V14 Code-Review Findings A–H Verification', () => {
       else process.env.MOCK_AI = origMockAi;
     }
   });
+
+  it('Playwright config allows test discovery without replica env while globalSetup and execution fail closed', async () => {
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.SCHOLR_TEST_RUN_ID;
+    delete cleanEnv.MONGODB_URI;
+    delete cleanEnv.MONGODB_URI_TEST;
+    delete cleanEnv.CI;
+
+    const globalSetupHref = new URL('../../../testing/global-setup.js', import.meta.url).href;
+    await assert.rejects(
+      () => {
+        try {
+          execFileSync(
+            process.execPath,
+            ['--input-type=module', '-e', `import(${JSON.stringify(globalSetupHref)}).then((m) => m.default())`],
+            { cwd: repoRoot, env: { ...cleanEnv, NODE_ENV: 'test' }, stdio: 'pipe', encoding: 'utf8' }
+          );
+          return Promise.resolve();
+        } catch (err) {
+          return Promise.reject(new Error(err.stderr || err.message));
+        }
+      },
+      /A disposable test run ID and NODE_ENV=test are required/
+    );
+
+    const playwrightCli = path.join(repoRoot, 'testing/node_modules/playwright/cli.js');
+    if (fs.existsSync(playwrightCli)) {
+      const listOut = execFileSync(
+        process.execPath,
+        [playwrightCli, 'test', '-c', path.join(repoRoot, 'testing/playwright.config.js'), '--list'],
+        { cwd: path.join(repoRoot, 'testing'), env: cleanEnv, stdio: 'pipe', encoding: 'utf8' }
+      );
+      assert.match(listOut, /\[chromium\]/);
+
+      await assert.rejects(
+        () => {
+          try {
+            execFileSync(
+              process.execPath,
+              [playwrightCli, 'test', '-c', path.join(repoRoot, 'testing/playwright.config.js')],
+              { cwd: path.join(repoRoot, 'testing'), env: cleanEnv, stdio: 'pipe', encoding: 'utf8' }
+            );
+            return Promise.resolve();
+          } catch (err) {
+            return Promise.reject(new Error((err.stderr || '') + (err.stdout || '') || err.message));
+          }
+        },
+        /A disposable test run ID and NODE_ENV=test are required/
+      );
+
+      const cfgHref = new URL('../../../testing/playwright.config.js', import.meta.url).href;
+      const discoveryCfgOut = execFileSync(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          `process.argv.push('test-server'); import(${JSON.stringify(cfgHref)}).then((m) => console.log(JSON.stringify({ hasWebServer: Boolean(m.default.webServer) })));`,
+        ],
+        { cwd: repoRoot, env: cleanEnv, stdio: 'pipe', encoding: 'utf8' }
+      );
+      assert.match(discoveryCfgOut, /"hasWebServer":false/);
+
+      await assert.rejects(
+        () => {
+          try {
+            execFileSync(
+              process.execPath,
+              [
+                '--input-type=module',
+                '-e',
+                `process.argv.push('test-server'); await import(${JSON.stringify(cfgHref)});`,
+              ],
+              {
+                cwd: repoRoot,
+                env: { ...cleanEnv, MONGODB_URI_TEST: 'mongodb+srv://unsafe.example.com/test' },
+                stdio: 'pipe',
+                encoding: 'utf8',
+              }
+            );
+            return Promise.resolve();
+          } catch (err) {
+            return Promise.reject(new Error((err.stderr || '') + (err.stdout || '') || err.message));
+          }
+        },
+        /A disposable test run ID and NODE_ENV=test are required/
+      );
+    }
+  });
 });
