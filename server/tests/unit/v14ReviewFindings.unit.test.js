@@ -46,7 +46,7 @@ import { fetchGithubMetrics } from '../../services/providers/githubProvider.js';
 import { fetchLeetcodeMetrics } from '../../services/providers/leetcodeProvider.js';
 import { DEFAULT_GEMINI_FALLBACK_MODELS } from '../../config/geminiModels.js';
 import { processDeletion, processDueDeletions } from '../../services/documentDeletion.js';
-import { setGeminiClientFactoryForTest, extractCertificate, sendChatMessage } from '../../controllers/aiController.js';
+import { setGeminiClientFactoryForTest, extractCertificate, sendChatMessage, getPersonalizedRecommendations } from '../../controllers/aiController.js';
 import { proxyPdf } from '../../controllers/uploadController.js';
 import { uploadResumeToCloud, uploadToCloudinary } from '../../middleware/upload.js';
 import { parseAndValidateDocumentSource } from '../../utils/documentDelivery.js';
@@ -1336,6 +1336,38 @@ describe('V14 Code-Review Findings A–H Verification', () => {
     } finally {
       User.findOne = origFindOne;
       console.warn = origWarn;
+    }
+  });
+
+  it('getPersonalizedRecommendations returns an array of structured items even when MOCK_AI returns a non-array object', async () => {
+    const origProfileFindOne = Profile.findOne;
+    const origActivityFind = Activity.find;
+    const origMockAi = process.env.MOCK_AI;
+    try {
+      process.env.MOCK_AI = 'true';
+      Profile.findOne = () => ({ populate: async () => ({ skills: ['JavaScript'], careerTrack: 'SDE' }) });
+      Activity.find = () => ({ sort: () => ({ limit: () => ({ select: async () => [] }) }) });
+      const res = {
+        statusCode: 200,
+        body: null,
+        status(c) { this.statusCode = c; return this; },
+        json(b) { this.body = b; return this; },
+      };
+      await getPersonalizedRecommendations({ user: { _id: new mongoose.Types.ObjectId() } }, res);
+      assert.equal(res.statusCode, 200);
+      assert.equal(res.body?.success, true);
+      assert.ok(Array.isArray(res.body?.recommendations));
+      assert.ok(res.body.recommendations.length > 0);
+      for (const rec of res.body.recommendations) {
+        assert.equal(typeof rec.text, 'string');
+        assert.ok(rec.text.length > 0);
+        assert.ok(['high', 'medium', 'low'].includes(rec.priority));
+      }
+    } finally {
+      Profile.findOne = origProfileFindOne;
+      Activity.find = origActivityFind;
+      if (origMockAi === undefined) delete process.env.MOCK_AI;
+      else process.env.MOCK_AI = origMockAi;
     }
   });
 });

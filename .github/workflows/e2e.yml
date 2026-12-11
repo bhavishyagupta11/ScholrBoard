@@ -8,7 +8,7 @@ on:
 
 jobs:
   e2e:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
 
     env:
@@ -81,7 +81,7 @@ jobs:
 
       - name: Wait for services
         run: |
-          npx wait-on http://localhost:5000/api/health http://localhost:5173 --timeout 120000
+          npx --yes wait-on http://localhost:5000/api/health http://localhost:5173 --timeout 120000
 
       - name: Run Playwright E2E tests
         run: npm run test:e2e

@@ -6,11 +6,12 @@ import { fileURLToPath } from 'node:url';
 import mongoose from '../../server/node_modules/mongoose/index.js';
 import { resetDB } from '../helpers/db.js';
 import { loginViaUI, loadTestUsers } from '../helpers/auth.js';
+import { ensureArtifactDirs } from '../helpers/artifactPaths.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pdfFixture = path.join(__dirname, '../fixtures/valid-pdf.pdf');
 const resumeFixture = path.join(__dirname, '../fixtures/sample-resume.pdf');
-const SCREENSHOT_DIR = 'C:\\Users\\Sbhav\\.gemini\\antigravity\\brain\\f7d2714d-19e0-480f-94ba-037f43495a5c';
+const { screenshotsDir: SCREENSHOT_DIR } = ensureArtifactDirs('final_production_smoke_test');
 
 test.describe('ScholrBoard Final Production Smoke Test - 20 Steps', () => {
   let dbConnection;

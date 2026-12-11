@@ -742,6 +742,37 @@ export const sendChatMessage = async (req, res) => {
   }
 };
 
+const DEFAULT_RECOMMENDATIONS = Object.freeze([
+  { text: 'Complete your profile and add recent activities for stronger recommendations.', priority: 'high', category: 'academic' },
+  { text: 'Sync at least one coding profile so your technical growth can be tracked.', priority: 'medium', category: 'coding' },
+  { text: 'Upload your latest resume to unlock ATS scoring and gap analysis.', priority: 'medium', category: 'career' },
+  { text: 'Log a short study session today to build streak-based learning analytics.', priority: 'low', category: 'wellness' },
+]);
+
+const normalizeRecommendationsPayload = (raw) => {
+  const list = Array.isArray(raw) ? raw : Array.isArray(raw?.recommendations) ? raw.recommendations : [];
+  const cleaned = list
+    .map((item) => {
+      if (typeof item === 'string') {
+        const text = item.trim();
+        return text ? { text, priority: 'medium', category: 'career' } : null;
+      }
+      if (!item || typeof item !== 'object') return null;
+      const text = typeof item.text === 'string'
+        ? item.text.trim()
+        : typeof item.recommendation === 'string'
+          ? item.recommendation.trim()
+          : '';
+      if (!text) return null;
+      const rawPriority = typeof item.priority === 'string' ? item.priority.toLowerCase().trim() : 'medium';
+      const priority = ['high', 'medium', 'low'].includes(rawPriority) ? rawPriority : 'medium';
+      const category = typeof item.category === 'string' && item.category.trim() ? item.category.trim() : 'career';
+      return { text, priority, category };
+    })
+    .filter(Boolean);
+  return cleaned.length > 0 ? cleaned : [...DEFAULT_RECOMMENDATIONS];
+};
+
 // ─── GET personalized recommendations ────────────────────────────────────────
 export const getPersonalizedRecommendations = async (req, res) => {
   try {
@@ -771,15 +802,12 @@ Format your response as a JSON array with this exact structure:
 Return ONLY the JSON array, no other text.`;
 
     const { text } = await generateWithModelFallback({ prompt, systemInstruction: systemContext, json: true });
-    let recommendations = [];
+    let recommendations = [...DEFAULT_RECOMMENDATIONS];
 
     try {
-      recommendations = parseJsonResponse(text);
+      recommendations = normalizeRecommendationsPayload(parseJsonResponse(text));
     } catch {
-      // If JSON parsing fails, return a safe fallback
-      recommendations = [
-        { text: 'Complete your profile to get personalized AI recommendations.', priority: 'high', category: 'academic' },
-      ];
+      recommendations = [...DEFAULT_RECOMMENDATIONS];
     }
 
     return res.json({ success: true, recommendations });
@@ -788,12 +816,7 @@ Return ONLY the JSON array, no other text.`;
     return res.json({
       success: true,
       degraded: true,
-      recommendations: [
-        { text: 'Complete your profile and add recent activities for stronger recommendations.', priority: 'high', category: 'academic' },
-        { text: 'Sync at least one coding profile so your technical growth can be tracked.', priority: 'medium', category: 'coding' },
-        { text: 'Upload your latest resume to unlock ATS scoring and gap analysis.', priority: 'medium', category: 'career' },
-        { text: 'Log a short study session today to build streak-based learning analytics.', priority: 'low', category: 'wellness' },
-      ],
+      recommendations: [...DEFAULT_RECOMMENDATIONS],
     });
   }
 };
@@ -838,6 +861,18 @@ Return ONLY the JSON, no other text.`;
       roadmap = parseJsonResponse(text);
     } catch {
       return res.status(500).json({ success: false, message: 'AI returned malformed roadmap. Try again.' });
+    }
+    if (!roadmap || typeof roadmap !== 'object' || !Array.isArray(roadmap.weeks)) {
+      roadmap = {
+        title: `Roadmap for ${goal}`,
+        overview: 'Structured weekly learning plan.',
+        weeks: [
+          { weekNumber: 1, theme: 'Foundation', topics: ['Clarify goal', 'Assess current skills'], resources: ['Official documentation and one beginner project'], milestone: 'Create a baseline plan', estimatedHours: 5 },
+          { weekNumber: 2, theme: 'Practice', topics: ['Core concepts', 'Small exercises'], resources: ['Practice platform or course module'], milestone: 'Finish one small deliverable', estimatedHours: 6 },
+        ],
+        prerequisites: ['Consistent weekly schedule'],
+        finalOutcome: 'A visible project or profile improvement aligned with your goal.',
+      };
     }
 
     // Save as a chat history item so user can refer back to it

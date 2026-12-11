@@ -42,6 +42,22 @@ const ContributionsChart = lazy(() =>
 
 const ChartSkeleton = () => <SkeletonCard height="h-full min-h-48" />;
 
+const normalizeRecommendations = (raw) => {
+  const list = Array.isArray(raw) ? raw : Array.isArray(raw?.recommendations) ? raw.recommendations : [];
+  return list
+    .map((rec) => {
+      if (typeof rec === 'string') return rec.trim() ? { text: rec.trim(), priority: 'medium', category: null } : null;
+      if (!rec || typeof rec !== 'object' || !rec.text) return null;
+      const priority = typeof rec.priority === 'string' && rec.priority.trim() ? rec.priority.trim().toLowerCase() : 'medium';
+      return {
+        text: String(rec.text),
+        priority,
+        category: typeof rec.category === 'string' ? rec.category : null,
+      };
+    })
+    .filter(Boolean);
+};
+
 // ─── Reusable stat card ────────────────────────────────────────────────────────
 function StatCard({ label, value, sub, color, loading, innerRef }) {
   const [count, setCount] = useState(0);
@@ -176,7 +192,7 @@ export function DashboardPage() {
 
     // AI Recommendations
     aiApi.getRecommendations().then((data) => {
-      setRecommendations(data?.recommendations || []);
+      setRecommendations(normalizeRecommendations(data?.recommendations));
     }).catch((err) => {
       setRecsError(err.message || 'AI recommendations unavailable');
     }).finally(() => setLoadingRecs(false));
@@ -482,7 +498,7 @@ export function DashboardPage() {
         title="AI Smart Suggestions"
         icon={Lightbulb}
         headerAction={recsError ? (
-          <button onClick={() => { setRecsError(null); setLoadingRecs(true); aiApi.getRecommendations().then((d) => setRecommendations(d?.recommendations || [])).catch((err) => setRecsError(err.message)).finally(() => setLoadingRecs(false)); }} className="flex items-center gap-1 text-xs text-blue-400">
+          <button onClick={() => { setRecsError(null); setLoadingRecs(true); aiApi.getRecommendations().then((d) => setRecommendations(normalizeRecommendations(d?.recommendations))).catch((err) => setRecsError(err.message)).finally(() => setLoadingRecs(false)); }} className="flex items-center gap-1 text-xs text-blue-400">
             <RefreshCw size={12} /> Retry
           </button>
         ) : null}
@@ -491,7 +507,7 @@ export function DashboardPage() {
           loading={loadingRecs}
           error={recsError}
           isEmpty={recommendations.length === 0}
-          onRetry={() => { setRecsError(null); setLoadingRecs(true); aiApi.getRecommendations().then((d) => setRecommendations(d?.recommendations || [])).catch((err) => setRecsError(err.message)).finally(() => setLoadingRecs(false)); }}
+          onRetry={() => { setRecsError(null); setLoadingRecs(true); aiApi.getRecommendations().then((d) => setRecommendations(normalizeRecommendations(d?.recommendations))).catch((err) => setRecsError(err.message)).finally(() => setLoadingRecs(false)); }}
           emptyIcon={Sparkles}
           emptyTitle="No AI suggestions available"
           emptyExplanation="Personalized AI recommendations require profile details and activities."
@@ -500,14 +516,14 @@ export function DashboardPage() {
           emptyCtaTo="/student/profile"
         >
           <div className="space-y-3">
-            {recommendations.map((rec, i) => (
+            {(Array.isArray(recommendations) ? recommendations : []).map((rec, i) => (
               <div key={i} className="p-3 rounded-md border-l-4" style={{
                 background: 'var(--bg-medium)',
                 borderLeftColor: rec.priority === 'high' ? 'var(--danger-color)' : rec.priority === 'medium' ? 'var(--primary-blue)' : 'var(--success-color)',
               }}>
                 <div className="text-sm">{rec.text}</div>
                 <div className="text-xs mt-1 flex items-center gap-2" style={{ color: rec.priority === 'high' ? 'var(--danger-color)' : 'var(--primary-blue)' }}>
-                  <span>{rec.priority?.toUpperCase()} PRIORITY</span>
+                  <span>{String(rec.priority || 'medium').toUpperCase()} PRIORITY</span>
                   {rec.category && <span className="opacity-60">· {rec.category}</span>}
                 </div>
               </div>

@@ -6,16 +6,12 @@ import { fileURLToPath } from 'node:url';
 import mongoose from '../../server/node_modules/mongoose/index.js';
 import { resetDB } from '../helpers/db.js';
 import { loginViaUI, loadTestUsers } from '../helpers/auth.js';
+import { ensureArtifactDirs } from '../helpers/artifactPaths.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-const CONV_ID = 'f7d2714d-19e0-480f-94ba-037f43495a5c';
-const BASE_DIR = `C:\\Users\\Sbhav\\.gemini\\antigravity\\brain\\${CONV_ID}`;
-const MANUAL_DIR = path.join(BASE_DIR, 'manual_acceptance');
+const { baseDir: BASE_DIR, screenshotsDir: MANUAL_DIR } = ensureArtifactDirs('manual_acceptance_walkthrough');
 const resumeFixture = path.join(__dirname, '../fixtures/valid-pdf.pdf');
-
-// Ensure directory exists
-fs.mkdirSync(MANUAL_DIR, { recursive: true });
 
 test.describe('ScholrBoard Final Pre-Deployment Manual Acceptance Walkthrough', () => {
   let dbConnection;
