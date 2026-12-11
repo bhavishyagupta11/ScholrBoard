@@ -45,7 +45,7 @@ export function validateStagingTargets(apiBase, frontendUrl) {
   }
 }
 
-async function apiCall(apiBase, pathname, { method = 'GET', token, body } = {}) {
+async function apiCall(apiBase, pathname, { method = 'GET', token, body, timeoutMs = 60_000 } = {}) {
   const headers = { ...(token ? { Authorization: `Bearer ${token}` } : {}) };
   let payload = body;
   if (body && !(body instanceof FormData)) {
@@ -57,7 +57,7 @@ async function apiCall(apiBase, pathname, { method = 'GET', token, body } = {}) 
     headers,
     body: payload,
     redirect: 'error',
-    signal: AbortSignal.timeout(60_000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   const text = await res.text();
   let json = null;
@@ -329,6 +329,57 @@ export function assertGithubSyncedProfile(profile, syncJson = null, requestId = 
 
 export function assertScholarshipMatchEligible(entry, context = '3.6/4.0 student vs 3.4/4.0 threshold') {
   assertMatchingItemEligible(entry, context);
+}
+
+export function assertDashboardRecommendationsResponse(res, requestIdFallback = 'none') {
+  assertApiStatus(res, 200, 'Fetch student AI dashboard recommendations failed');
+  const reqId = res?.requestId || requestIdFallback;
+  const recs = res?.json?.recommendations;
+  if (res?.json?.success !== true || !Array.isArray(recs) || recs.length === 0) {
+    throw new Error(
+      `Dashboard AI recommendations must return success=true and a non-empty array `
+      + `(requestId=${reqId}, success=${JSON.stringify(res?.json?.success ?? null)}, `
+      + `type=${recs === null ? 'null' : Array.isArray(recs) ? `array(${recs.length})` : typeof recs})`
+    );
+  }
+  for (let i = 0; i < recs.length; i += 1) {
+    const rec = recs[i];
+    if (!rec || typeof rec !== 'object' || typeof rec.text !== 'string' || !rec.text.trim()) {
+      throw new Error(`Dashboard AI recommendation[${i}] missing non-empty text (requestId=${reqId})`);
+    }
+    const prio = typeof rec.priority === 'string' ? rec.priority.trim().toLowerCase() : '';
+    if (!['high', 'medium', 'low'].includes(prio)) {
+      throw new Error(`Dashboard AI recommendation[${i}] invalid priority ${JSON.stringify(rec.priority)} (requestId=${reqId})`);
+    }
+  }
+  return {
+    count: recs.length,
+    degraded: Boolean(res?.json?.degraded),
+    requestId: reqId,
+  };
+}
+
+/** Assert Student Dashboard triggers GET /api/ai/recommendations and renders normalized cards cleanly. */
+async function verifyDashboardRecommendationsUi(page, triggerNavigationFn) {
+  const recsUiPromise = page.waitForResponse(
+    (r) => r.url().endsWith('/api/ai/recommendations') && r.request().method() === 'GET',
+    { timeout: 75_000 }
+  );
+  await triggerNavigationFn();
+  const recsUiResp = await recsUiPromise;
+  const recsUiJson = await recsUiResp.json().catch(() => null);
+  assertDashboardRecommendationsResponse({
+    method: 'GET',
+    pathname: '/ai/recommendations',
+    status: recsUiResp.status(),
+    requestId: recsUiResp.headers()['rndr-id'] || recsUiResp.headers()['x-request-id'] || 'none',
+    json: recsUiJson,
+  });
+  const recsCard = page.locator('.card').filter({ hasText: 'AI Smart Suggestions' }).first();
+  await recsCard.waitFor({ state: 'visible', timeout: 15_000 });
+  await recsCard.getByText(/\b(HIGH|MEDIUM|LOW) PRIORITY\b/i).first().waitFor({ state: 'visible', timeout: 15_000 });
+  const recsText = await recsCard.innerText();
+  assert(!recsText.includes('AI recommendations unavailable'), 'Dashboard AI Smart Suggestions unexpectedly rendered error state');
 }
 
 export function createHiddenInputParser() {
@@ -651,6 +702,7 @@ export async function runPasswordResetAcceptance({
 
 export async function runAcceptance() {
   const resetOnly = process.argv.includes('--reset-only');
+  const recommendationsOnly = process.argv.includes('--recommendations-only');
   const triggerReset = process.argv.includes('--trigger-reset') || process.argv.includes('--interactive-reset') || resetOnly;
   const interactiveReset = process.argv.includes('--interactive-reset') || (resetOnly && process.stdin.isTTY);
   const skipRestore = process.argv.includes('--no-restore');
@@ -669,7 +721,7 @@ export async function runAcceptance() {
   const advisorPass = process.env.QA_ADVISOR_PASSWORD || sharedPass;
   const coordinatorPass = process.env.QA_COORDINATOR_PASSWORD || sharedPass;
 
-  const requiredCreds = resetOnly
+  const requiredCreds = (resetOnly || recommendationsOnly)
     ? { studentEmail, studentPass }
     : { adminEmail, advisorEmail, coordinatorEmail, studentEmail, adminPass, advisorPass, coordinatorPass, studentPass };
   for (const [k, v] of Object.entries(requiredCreds)) {
@@ -677,9 +729,54 @@ export async function runAcceptance() {
   }
 
   const ts = Date.now();
-  const report = { ts, mode: resetOnly ? 'reset-only' : 'full', checks: {} };
+  const report = { ts, mode: resetOnly ? 'reset-only' : recommendationsOnly ? 'recommendations-only' : 'full', checks: {} };
   const pwUrl = pathToFileURL(path.resolve(process.cwd(), 'testing/node_modules/playwright/index.mjs')).href;
   const { chromium } = await import(pwUrl);
+
+  if (recommendationsOnly) {
+    const student = await loginRole(apiBase, studentEmail, studentPass, 'student');
+    const recsApiRes = await apiCall(apiBase, '/ai/recommendations', { token: student.token, timeoutMs: 75_000 });
+    report.checks.dashboardRecommendationsApi = assertDashboardRecommendationsResponse(recsApiRes, recsApiRes.requestId || 'none');
+    logStepPass('rec-api', `Dashboard AI recommendations API returned ${report.checks.dashboardRecommendationsApi.count} normalized items (degraded=${report.checks.dashboardRecommendationsApi.degraded})`);
+
+    const uiResult = await openStagingUiSession(chromium, frontendUrl, apiBase, async (browser) => {
+      const errors = [];
+      const apiFailures = [];
+      let sawStg = false;
+      let sawPrd = false;
+      const context = await browser.newContext();
+      const page = await context.newPage();
+      page.on('pageerror', (e) => errors.push(e.message));
+      page.on('request', (req) => {
+        if (req.url().startsWith(apiBase)) sawStg = true;
+        if (req.url().includes('scholrboard.onrender.com')) sawPrd = true;
+      });
+      page.on('response', (res) => {
+        if (res.url().startsWith(apiBase) && res.status() >= 400) {
+          const pathname = new URL(res.url()).pathname;
+          const reqId = res.headers()['rndr-id'] || res.headers()['x-request-id'] || 'none';
+          apiFailures.push(`${res.request().method()} ${pathname} -> HTTP ${res.status()} (requestId=${reqId})`);
+        }
+      });
+
+      await page.goto(`${frontendUrl}/login/student`, { waitUntil: 'networkidle' });
+      await page.locator('#student-login-email').fill(studentEmail);
+      await page.locator('#student-login-password').fill(studentPass);
+      await verifyDashboardRecommendationsUi(page, async () => {
+        await page.getByRole('button', { name: 'Sign in' }).click();
+        await page.waitForURL((u) => u.pathname === '/student' || u.pathname.startsWith('/student/dashboard'), { timeout: 25_000 });
+      });
+      return { sawStagingApi: sawStg, sawProdApi: sawPrd, uiErrors: errors, uiApiFailures: apiFailures };
+    });
+    assert(
+      uiResult.sawStagingApi && !uiResult.sawProdApi && uiResult.uiErrors.length === 0 && uiResult.uiApiFailures.length === 0,
+      `Dashboard recommendations UI check failed (staging=${uiResult.sawStagingApi}, prod=${uiResult.sawProdApi}, pageErrors=${uiResult.uiErrors.length}, apiFailures=${JSON.stringify(uiResult.uiApiFailures)})`
+    );
+    report.checks.dashboardRecommendationsUi = 'PASS';
+    logStepPass('rec-ui', 'Student Dashboard AI Smart Suggestions rendered normalized recommendations -> staging API with 0 errors');
+    console.log(JSON.stringify(report, null, 2));
+    return;
+  }
 
   if (resetOnly) {
     await loginRole(apiBase, studentEmail, studentPass, 'student');
@@ -994,7 +1091,12 @@ export async function runAcceptance() {
   report.checks.staffAndSupport = 'PASS';
   logStepPass('6/8', 'Support tickets & contact inbox (create 201 -> assign 200 -> reply 201 -> resolve/close 200)');
 
-  // 7. Browser UI check on Admin & Faculty portals
+  // 6b. Targeted Dashboard AI Recommendations API check (0a325fc normalization / array guarantee)
+  const recsApiRes = await apiCall(apiBase, '/ai/recommendations', { token: student.token, timeoutMs: 75_000 });
+  report.checks.dashboardRecommendationsApi = assertDashboardRecommendationsResponse(recsApiRes, recsApiRes.requestId || 'none');
+  logStepPass('6b/8', `Dashboard AI recommendations API (${report.checks.dashboardRecommendationsApi.count} array items, degraded=${report.checks.dashboardRecommendationsApi.degraded})`);
+
+  // 7. Browser UI check on Admin, Faculty & Student portals (incl. Coding/Developer Score & Dashboard AI Smart Suggestions)
   const { sawStagingApi, sawProdApi, uiErrors, uiApiFailures } = await openStagingUiSession(chromium, frontendUrl, apiBase, async (browser) => {
     const errors = [];
     const apiFailures = [];
@@ -1052,6 +1154,10 @@ export async function runAcceptance() {
     assert(devText.includes(String(report.checks.githubSync.developerScore)), `Developer Dashboard missing refreshed score ${report.checks.githubSync.developerScore}`);
     assert(devText.includes('Last full sync:'), 'Developer Dashboard missing Last full sync timestamp');
     assert(/GitHub:\s*[1-9]\d*%/.test(devText), 'Developer Dashboard missing non-zero GitHub weight percentage');
+
+    await verifyDashboardRecommendationsUi(page, () =>
+      page.goto(`${frontendUrl}/student`, { waitUntil: 'networkidle' })
+    );
     return { sawStagingApi: sawStg, sawProdApi: sawPrd, uiErrors: errors, uiApiFailures: apiFailures };
   });
   assert(
@@ -1060,7 +1166,8 @@ export async function runAcceptance() {
   );
   report.checks.facultyAdminPortalUi = 'PASS';
   report.checks.studentGithubDeveloperUi = 'PASS';
-  logStepPass('7/8', 'Faculty, Admin & Student (Coding/Developer Score) UI -> staging API with 0 prod calls and 0 errors');
+  report.checks.studentDashboardRecommendationsUi = 'PASS';
+  logStepPass('7/8', 'Faculty, Admin & Student (Coding, Developer Score & Dashboard AI Recommendations) UI -> staging API with 0 prod calls and 0 errors');
 
   // 8. Allowlisted student password-reset delivery & optional browser reset-link consumption (+ restore)
   const resetResult = await runPasswordResetAcceptance({

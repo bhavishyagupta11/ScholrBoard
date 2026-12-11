@@ -210,4 +210,52 @@ test.describe('V14 Navigation Responsiveness, Fault Isolation & Developer Sync R
     const cleaned = extractResetToken(parser.value);
     expect(cleaned).toBe(syntheticHex);
   });
+
+  test('Student Dashboard AI Smart Suggestions normalizes legacy non-array payloads and renders array responses cleanly', async ({ page }) => {
+    const pageErrors = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    // Verify array payload renders normalized AI Smart Suggestions cleanly (matching 0a325fc backend shape)
+    await page.route(`${API_BASE}/ai/recommendations`, async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: true,
+          degraded: false,
+          recommendations: [
+            { text: 'Sync at least one coding profile so your technical growth can be tracked.', priority: 'medium', category: 'coding' },
+          ],
+        }),
+      });
+    });
+
+    await loginViaUI(page, 'student');
+    const recsCard = page.locator('.card').filter({ hasText: 'AI Smart Suggestions' }).first();
+    await expect(recsCard).toBeVisible();
+    await expect(recsCard.getByText('Sync at least one coding profile so your technical growth can be tracked.')).toBeVisible();
+    await expect(recsCard.getByText('MEDIUM PRIORITY')).toBeVisible();
+
+    // Verify client normalizeRecommendations prevents UI crash even if a nested object response arrives
+    await page.unroute(`${API_BASE}/ai/recommendations`);
+    await page.route(`${API_BASE}/ai/recommendations`, async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: true,
+          recommendations: {
+            recommendations: [
+              { text: 'Ship an end-to-end portfolio deployment.', priority: 'high', category: 'career' },
+            ],
+          },
+        }),
+      });
+    });
+    await page.goto('/student/certificates');
+    await page.goto('/student');
+    await expect(recsCard.getByText('Ship an end-to-end portfolio deployment.')).toBeVisible();
+    await expect(recsCard.getByText('HIGH PRIORITY')).toBeVisible();
+    expect(pageErrors).toEqual([]);
+  });
 });

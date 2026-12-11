@@ -38,6 +38,7 @@ import {
   formatApiFailure,
   isProfileFieldVerified,
   assertGithubSyncedProfile,
+  assertDashboardRecommendationsResponse,
 } from '../../../testing/scripts/verify-staging-acceptance.mjs';
 import { resetPassword } from '../../controllers/authController.js';
 import crypto from 'node:crypto';
@@ -1457,5 +1458,47 @@ describe('V14 Code-Review Findings A–H Verification', () => {
         /A disposable test run ID and NODE_ENV=test are required/
       );
     }
+  });
+
+  it('assertDashboardRecommendationsResponse validates normalized array responses and rejects non-array objects', () => {
+    const validSummary = assertDashboardRecommendationsResponse({
+      method: 'GET',
+      pathname: '/ai/recommendations',
+      status: 200,
+      requestId: 'rndr-recs-ok',
+      json: {
+        success: true,
+        degraded: false,
+        recommendations: [
+          { text: 'Build one production-style project.', priority: 'high', category: 'career' },
+        ],
+      },
+    });
+    assert.deepEqual(validSummary, { count: 1, degraded: false, requestId: 'rndr-recs-ok' });
+
+    assert.throws(
+      () => assertDashboardRecommendationsResponse({
+        method: 'GET',
+        pathname: '/ai/recommendations',
+        status: 200,
+        requestId: 'rndr-recs-obj',
+        json: {
+          success: true,
+          recommendations: { recommendations: [{ text: 'Nested object shape', priority: 'medium' }] },
+        },
+      }),
+      /must return success=true and a non-empty array.*type=object/
+    );
+
+    assert.throws(
+      () => assertDashboardRecommendationsResponse({
+        method: 'GET',
+        pathname: '/ai/recommendations',
+        status: 200,
+        requestId: 'rndr-recs-empty',
+        json: { success: true, recommendations: [] },
+      }),
+      /type=array\(0\)/
+    );
   });
 });
