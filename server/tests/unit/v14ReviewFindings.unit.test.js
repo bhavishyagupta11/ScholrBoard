@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import Activity from '../../models/Activity.js';
 import mongoose from 'mongoose';
@@ -42,6 +42,8 @@ import {
   awaitResponseAcrossAction,
   verifyDashboardRecommendationsUi,
   openStagingUiSession,
+  matchTransientNavError,
+  navigateWithRetry,
 } from '../../../testing/scripts/verify-staging-acceptance.mjs';
 import { resetPassword } from '../../controllers/authController.js';
 import crypto from 'node:crypto';
@@ -1643,7 +1645,8 @@ describe('V14 Code-Review Findings A–H Verification', () => {
               },
               { timeoutMs: 2000, phaseLabel: 'nav_reset_case' }
             );
-          }
+          },
+          { waitFn: async () => {} }
         ),
         (err) => /ERR_CONNECTION_RESET/.test(err.message) && !/Target page, context or browser has been closed/.test(err.message)
       );
@@ -1723,5 +1726,149 @@ describe('V14 Code-Review Findings A–H Verification', () => {
       if (origGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
       else process.env.GEMINI_API_KEY = origGeminiKey;
     }
+  });
+
+  it('navigateWithRetry and openStagingUiSession recover from transient ERR_NETWORK_IO_SUSPENDED, report retries, preserve diagnostics, and keep non-idempotent flows unretried', async () => {
+    assert.equal(matchTransientNavError(new Error('page.goto: net::ERR_NETWORK_IO_SUSPENDED at https://scholr-board-staging.vercel.app/login/faculty')), 'ERR_NETWORK_IO_SUSPENDED');
+    assert.equal(matchTransientNavError(new Error('page.goto: net::ERR_NETWORK_CHANGED')), 'ERR_NETWORK_CHANGED');
+    assert.equal(matchTransientNavError(new Error('Target page was closed')), null);
+
+    // 1. Bounded recovery on transient ERR_NETWORK_IO_SUSPENDED + ERR_NETWORK_CHANGED with retry telemetry
+    let gotoCalls = 0;
+    const retries = [];
+    const warnings = [];
+    const origWarn = console.warn;
+    console.warn = (...args) => warnings.push(args.join(' '));
+    try {
+      const okPage = {
+        isClosed: () => false,
+        goto: async () => {
+          gotoCalls += 1;
+          if (gotoCalls === 1) throw new Error('page.goto: net::ERR_NETWORK_IO_SUSPENDED at https://scholr-board-staging.vercel.app/login/faculty');
+          if (gotoCalls === 2) throw new Error('page.goto: net::ERR_NETWORK_CHANGED at https://scholr-board-staging.vercel.app/login/faculty');
+          return { status: () => 200 };
+        },
+      };
+      const navRes = await navigateWithRetry(okPage, 'https://scholr-board-staging.vercel.app/login/faculty', {
+        maxAttempts: 3,
+        baseDelayMs: 5,
+        phaseLabel: 'faculty_login_nav',
+        onRetry: (evt) => retries.push(evt),
+        waitFn: async () => {},
+      });
+      assert.equal(navRes.status(), 200);
+      assert.equal(gotoCalls, 3);
+      assert.equal(retries.length, 2);
+      assert.deepEqual(retries.map((r) => [r.attempt, r.code]), [[1, 'ERR_NETWORK_IO_SUSPENDED'], [2, 'ERR_NETWORK_CHANGED']]);
+      assert.equal(warnings.filter((w) => w.includes('[RETRY faculty_login_nav]')).length, 2);
+
+      // 2. Exhausting retries preserves original ERR_NETWORK_IO_SUSPENDED diagnostics and retryTrail
+      const failingPage = {
+        isClosed: () => false,
+        goto: async () => {
+          throw new Error('page.goto: net::ERR_NETWORK_IO_SUSPENDED at https://scholr-board-staging.vercel.app/login/faculty');
+        },
+      };
+      await assert.rejects(
+        () => navigateWithRetry(failingPage, 'https://scholr-board-staging.vercel.app/login/faculty', {
+          maxAttempts: 3,
+          baseDelayMs: 1,
+          phaseLabel: 'faculty_exhausted',
+          waitFn: async () => {},
+        }),
+        (err) => /after 3 attempts in faculty_exhausted/.test(err.message)
+          && /ERR_NETWORK_IO_SUSPENDED/.test(err.message)
+          && Array.isArray(err.retryTrail)
+          && err.retryTrail.length === 3
+      );
+
+      // 3. Non-transient error fails immediately on attempt 1 with zero retries
+      let nonTransientCalls = 0;
+      const nonTransientPage = {
+        isClosed: () => false,
+        goto: async () => {
+          nonTransientCalls += 1;
+          throw new Error('Cannot navigate to invalid URL');
+        },
+      };
+      await assert.rejects(
+        () => navigateWithRetry(nonTransientPage, 'bad-url', { maxAttempts: 3, waitFn: async () => {} }),
+        /Cannot navigate to invalid URL/
+      );
+      assert.equal(nonTransientCalls, 1);
+
+      // 4. openStagingUiSession retries read-only flow once when allowSessionRetry=true,
+      //    and NEVER retries non-idempotent flows when allowSessionRetry=false (e.g., reset password submit)
+      let readOnlyLaunches = 0;
+      const readOnlyResult = await openStagingUiSession(
+        {
+          launch: async () => {
+            readOnlyLaunches += 1;
+            return { close: async () => {} };
+          },
+        },
+        'https://scholr-board-staging.vercel.app',
+        'https://scholrboard-staging.onrender.com/api',
+        async () => {
+          if (readOnlyLaunches === 1) throw new Error('page.goto: net::ERR_NETWORK_IO_SUSPENDED');
+          return { recovered: true };
+        },
+        { allowSessionRetry: true, waitFn: async () => {}, retryDelayMs: 1, phaseLabel: 'readonly_ui_test' }
+      );
+      assert.deepEqual(readOnlyResult, { recovered: true });
+      assert.equal(readOnlyLaunches, 2);
+
+      let resetLaunches = 0;
+      await assert.rejects(
+        () => openStagingUiSession(
+          {
+            launch: async () => {
+              resetLaunches += 1;
+              return { close: async () => {} };
+            },
+          },
+          'https://scholr-board-staging.vercel.app',
+          'https://scholrboard-staging.onrender.com/api',
+          async () => {
+            throw new Error('POST /api/auth/reset-password failed: net::ERR_NETWORK_IO_SUSPENDED');
+          },
+          { allowSessionRetry: false, waitFn: async () => {}, phaseLabel: 'reset_no_retry' }
+        ),
+        /ERR_NETWORK_IO_SUSPENDED/
+      );
+      assert.equal(resetLaunches, 1);
+    } finally {
+      console.warn = origWarn;
+    }
+  });
+
+  it('--ui-only CLI validation rejects conflicting targeted flags and missing Step 7 credentials before launching Playwright', () => {
+    const scriptPath = path.join(repoRoot, 'testing/scripts/verify-staging-acceptance.mjs');
+    const baseEnv = {
+      ...process.env,
+      SCHOLR_QA_STAGING_API_URL: 'https://scholrboard-staging.onrender.com/api',
+      SCHOLR_QA_STAGING_FRONTEND_URL: 'https://scholr-board-staging.vercel.app',
+      QA_ADMIN_EMAIL: '',
+      QA_ADVISOR_EMAIL: '',
+      QA_COORDINATOR_EMAIL: '',
+      SCHOLR_QA_STUDENT_EMAIL: '',
+      QA_SEED_PASSWORD: '',
+    };
+
+    const conflict = spawnSync(process.execPath, [scriptPath, '--ui-only', '--reset-only'], {
+      cwd: repoRoot,
+      env: baseEnv,
+      encoding: 'utf8',
+    });
+    assert.equal(conflict.status, 1);
+    assert.match(conflict.stderr, /Specify only one targeted mode flag/);
+
+    const missingCreds = spawnSync(process.execPath, [scriptPath, '--ui-only'], {
+      cwd: repoRoot,
+      env: baseEnv,
+      encoding: 'utf8',
+    });
+    assert.equal(missingCreds.status, 1);
+    assert.match(missingCreds.stderr, /Missing required QA acceptance credential env: adminEmail/);
   });
 });

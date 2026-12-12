@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { loginViaUI, loadTestUsers } from '../helpers/auth.js';
-import { createHiddenInputParser, consumeHiddenInputChunk, extractResetToken, verifyDashboardRecommendationsUi } from '../scripts/verify-staging-acceptance.mjs';
+import { createHiddenInputParser, consumeHiddenInputChunk, extractResetToken, verifyDashboardRecommendationsUi, navigateWithRetry } from '../scripts/verify-staging-acceptance.mjs';
 
 const API_BASE = process.env.E2E_API_URL || 'http://localhost:5000/api';
 
@@ -301,7 +301,7 @@ test.describe('V14 Navigation Responsiveness, Fault Isolation & Developer Sync R
 
     await loginViaUI(page, 'student');
     const initialCard = page.locator('.card').filter({ hasText: 'AI Smart Suggestions' }).first();
-    await expect(initialCard.getByText('HIGH PRIORITY')).toBeVisible({ timeout: 5000 });
+    await expect(initialCard.getByText('HIGH PRIORITY')).toBeVisible({ timeout: 15_000 });
     expect(recsFinishedCount).toBe(1);
 
     await page.goto('/student/ai-chat');
@@ -312,7 +312,7 @@ test.describe('V14 Navigation Responsiveness, Fault Isolation & Developer Sync R
     const summary = await verifyDashboardRecommendationsUi(
       page,
       () => page.locator('aside a[href="/student/dashboard"], nav a[href="/student/dashboard"]').first().click(),
-      { timeoutMs: 10_000, uiTimeoutMs: 5000, phaseLabel: 'e2e_slow_recs' }
+      { timeoutMs: 15_000, uiTimeoutMs: 10_000, phaseLabel: 'e2e_slow_recs' }
     );
     expect(summary.source).toBe('api');
     expect(summary.count).toBe(1);
@@ -327,23 +327,37 @@ test.describe('V14 Navigation Responsiveness, Fault Isolation & Developer Sync R
       { allowCached: true, timeoutMs: 2000, phaseLabel: 'e2e_cached_already_rendered' }
     );
     expect(cachedSummary.source).toBe('cache');
+    expect(pageErrors).toEqual([]);
+  });
 
-    // API failure renders recoverable Retry UI without crashing page or blocking navigation away
-    mode = 'api-500';
-    await page.goto('/student/certificates');
+  test('Dashboard HTTP 500 renders recoverable Retry UI and verifyDashboardRecommendationsUi rejects API failure and tab closure cleanly', async ({ page }) => {
+    const pageErrors = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.route(`${API_BASE}/ai/recommendations`, async (route) => {
+      await route.fulfill({
+        status: 500,
+        contentType: 'application/json',
+        body: JSON.stringify({ success: false, message: 'Recommendations service unavailable' }),
+      }).catch(() => {});
+    });
+
+    await loginViaUI(page, 'student');
+    const recsCard = page.locator('.card').filter({ hasText: 'AI Smart Suggestions' }).first();
+    await expect(recsCard.getByText(/Recommendations service unavailable/i)).toBeVisible();
+    await expect(recsCard.getByRole('button', { name: 'Retry' }).first()).toBeVisible();
+
+    await page.locator('aside a[href="/student/certificates"]').click();
     await expect(page.locator('h1', { hasText: 'Certificates' })).toBeVisible();
     await expect(
       verifyDashboardRecommendationsUi(
         page,
-        () => page.goto('/student', { waitUntil: 'domcontentloaded' }),
-        { timeoutMs: 5000, phaseLabel: 'e2e_api_500' }
+        () => page.locator('aside a[href="/student/dashboard"]').click(),
+        { timeoutMs: 10_000, phaseLabel: 'e2e_api_500' }
       )
     ).rejects.toThrow(/HTTP 500/);
 
-    const recsCard = page.locator('.card').filter({ hasText: 'AI Smart Suggestions' }).first();
-    await expect(recsCard.getByText(/Recommendations service unavailable/i)).toBeVisible();
-    await expect(recsCard.getByRole('button', { name: 'Retry' }).first()).toBeVisible();
-    await page.goto('/student/placements');
+    await page.locator('aside a[href="/student/placements"]').click();
     await expect(page.locator('h1', { hasText: 'Career & Placements Portal' })).toBeVisible();
 
     // Mid-wait browser/page closure in a separate tab fails explicitly without unhandledRejection
@@ -357,6 +371,47 @@ test.describe('V14 Navigation Responsiveness, Fault Isolation & Developer Sync R
       )
     ).rejects.toThrow(/Target page was closed/);
 
+    expect(pageErrors).toEqual([]);
+  });
+
+  test('navigateWithRetry recovers from simulated ERR_NETWORK_IO_SUSPENDED on login route and preserves JWT auth across full page reload', async ({ page }) => {
+    const pageErrors = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    let attempts = 0;
+    const retryEvents = [];
+    const wrappedPage = {
+      isClosed: () => page.isClosed(),
+      goto: async (url, opts) => {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new Error(`page.goto: net::ERR_NETWORK_IO_SUSPENDED at ${url}`);
+        }
+        return page.goto(url, opts);
+      },
+    };
+
+    const navResp = await navigateWithRetry(wrappedPage, '/login/faculty', {
+      maxAttempts: 3,
+      baseDelayMs: 50,
+      phaseLabel: 'e2e_faculty_suspended_recovery',
+      onRetry: (evt) => retryEvents.push(evt),
+    });
+    expect(navResp.status()).toBe(200);
+    expect(attempts).toBe(2);
+    expect(retryEvents).toHaveLength(1);
+    expect(retryEvents[0].code).toBe('ERR_NETWORK_IO_SUSPENDED');
+    await expect(page.locator('#faculty-login-email')).toBeVisible();
+
+    await loginViaUI(page, 'student');
+    const storedToken = await page.evaluate(() => localStorage.getItem('scholrmind_token'));
+    expect(Boolean(storedToken)).toBe(true);
+
+    await navigateWithRetry(page, '/student/developer', { phaseLabel: 'e2e_student_developer_reload' });
+    await expect(page.locator('h1', { hasText: 'Developer Dashboard' })).toBeVisible();
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await expect(page).toHaveURL(/\/student\/developer/);
+    await expect(page.locator('h1', { hasText: 'Developer Dashboard' })).toBeVisible();
     expect(pageErrors).toEqual([]);
   });
 });

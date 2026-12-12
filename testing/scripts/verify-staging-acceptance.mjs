@@ -708,10 +708,92 @@ async function resolveFrontendIpv4(hostname) {
   return aRecord?.data || null;
 }
 
-export async function openStagingUiSession(chromium, frontendUrl, apiBase, runUiFlow) {
+const TRANSIENT_NAV_ERROR_CODES = [
+  'ERR_NETWORK_IO_SUSPENDED',
+  'ERR_NETWORK_CHANGED',
+  'ERR_INTERNET_DISCONNECTED',
+  'ERR_CONNECTION_RESET',
+  'ERR_CONNECTION_ABORTED',
+  'ERR_TIMED_OUT',
+  'ERR_NAME_NOT_RESOLVED',
+  'ERR_ADDRESS_UNREACHABLE',
+];
+
+export function matchTransientNavError(err) {
+  const msg = String(err?.message || err || '');
+  return TRANSIENT_NAV_ERROR_CODES.find((code) => msg.includes(code)) || null;
+}
+
+/**
+ * Bounded retry strictly for idempotent browser GET navigations (page.goto).
+ * Never retry non-idempotent form submissions or write API calls blindly.
+ */
+export async function navigateWithRetry(page, url, options = {}) {
+  const {
+    waitUntil = 'domcontentloaded',
+    timeout = 25_000,
+    maxAttempts = 3,
+    baseDelayMs = 1_000,
+    phaseLabel = 'page_goto',
+    onRetry = null,
+    waitFn = null,
+  } = options;
+
+  const sleep = waitFn || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const retryTrail = [];
+  let lastErr = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    if (!page || page.isClosed?.()) {
+      throw new Error(`Navigation aborted in ${phaseLabel}: target page was closed before visiting ${url}`);
+    }
+    try {
+      return await page.goto(url, { waitUntil, timeout });
+    } catch (err) {
+      lastErr = err;
+      const code = matchTransientNavError(err);
+      const rawMsg = err?.message || String(err);
+      retryTrail.push({ attempt, code: code || 'NON_TRANSIENT', message: rawMsg });
+
+      if (!code || attempt >= maxAttempts) {
+        const prefix = retryTrail.length > 1
+          ? `Navigation failed after ${attempt} attempts in ${phaseLabel} (${retryTrail.map((r) => `#${r.attempt}:${r.code}`).join(', ')}): `
+          : '';
+        const finalErr = new Error(`${prefix}${rawMsg}`, { cause: err });
+        finalErr.retryTrail = retryTrail;
+        throw finalErr;
+      }
+
+      const delayMs = baseDelayMs * attempt;
+      const event = { attempt, maxAttempts, delayMs, code, url, phaseLabel, message: rawMsg };
+      console.warn(`[RETRY ${phaseLabel}] Transient ${code} on ${url} (attempt ${attempt}/${maxAttempts}; retrying in ${delayMs}ms): ${rawMsg}`);
+      if (typeof onRetry === 'function') onRetry(event);
+
+      await sleep(delayMs);
+      if (page.isClosed?.()) {
+        const closedErr = new Error(`Target page closed during backoff after ${code} in ${phaseLabel} on ${url}`, { cause: err });
+        closedErr.retryTrail = retryTrail;
+        throw closedErr;
+      }
+    }
+  }
+  throw lastErr;
+}
+
+export async function openStagingUiSession(chromium, frontendUrl, apiBase, runUiFlow, options = {}) {
+  const {
+    allowSessionRetry = true,
+    onRetry = null,
+    waitFn = null,
+    retryDelayMs = 1_500,
+    phaseLabel = 'staging_ui_session',
+  } = options;
+  const sleep = waitFn || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   const explicitRules = process.env.PW_HOST_RESOLVER_RULES;
   const attempts = [explicitRules ? [`--host-resolver-rules=${explicitRules}`] : []];
+  const retryTrail = [];
   let lastErr;
+
   for (let i = 0; i < 2; i += 1) {
     const args = attempts[i];
     if (!args) break;
@@ -720,13 +802,29 @@ export async function openStagingUiSession(chromium, frontendUrl, apiBase, runUi
       return await runUiFlow(browser);
     } catch (err) {
       lastErr = err;
-      if (i === 0 && !explicitRules && String(err.message || '').includes('ERR_CONNECTION_RESET')) {
+      const code = matchTransientNavError(err);
+      const rawMsg = err?.message || String(err);
+      retryTrail.push({ sessionAttempt: i + 1, code: code || 'NON_TRANSIENT', message: rawMsg });
+
+      if (i === 0 && allowSessionRetry && code) {
         const host = new URL(frontendUrl).hostname;
-        const ipv4 = await resolveFrontendIpv4(host).catch(() => null);
-        if (ipv4) {
-          attempts.push([`--host-resolver-rules=MAP ${host} ${ipv4}`]);
-          continue;
+        let nextArgs = args;
+        if (!explicitRules) {
+          const ipv4 = await resolveFrontendIpv4(host).catch(() => null);
+          if (ipv4) nextArgs = [`--host-resolver-rules=MAP ${host} ${ipv4}`];
         }
+        console.warn(`[RETRY ${phaseLabel}] Browser session interrupted by transient ${code}; relaunching fresh Chromium session (${nextArgs !== args ? 'IPv4 resolver rule' : 'preserved resolver'}) after ${retryDelayMs}ms: ${rawMsg}`);
+        if (typeof onRetry === 'function') {
+          onRetry({ sessionAttempt: i + 1, maxSessions: 2, delayMs: retryDelayMs, code, usedIpv4Rule: nextArgs !== args, message: rawMsg });
+        }
+        attempts.push(nextArgs);
+        await sleep(retryDelayMs);
+        continue;
+      }
+      if (retryTrail.length > 1) {
+        const finalErr = new Error(`UI session failed after ${retryTrail.length} attempts (${retryTrail.map((r) => `#${r.sessionAttempt}:${r.code}`).join(', ')}): ${rawMsg}`, { cause: err });
+        finalErr.retryTrail = retryTrail;
+        throw finalErr;
       }
       throw err;
     } finally {
@@ -757,7 +855,12 @@ export async function consumeResetLinkInBrowser({
           // Ignore non-standard URLs such as data: or about:
         }
       });
-      await page.goto(`${frontendUrl}/reset-password?token=${encodeURIComponent(resetToken)}`, { waitUntil: 'domcontentloaded' });
+      // Retry only initial idempotent GET page load; never retry the non-idempotent POST password reset submit below.
+      await navigateWithRetry(
+        page,
+        `${frontendUrl}/reset-password?token=${encodeURIComponent(resetToken)}`,
+        { phaseLabel: 'reset_password_page_load' }
+      );
       await page.locator('#new-password').waitFor({ state: 'visible', timeout: 15_000 });
       await page.locator('#new-password').fill(newPassword);
       await page.locator('#confirm-new-password').fill(newPassword);
@@ -786,7 +889,7 @@ export async function consumeResetLinkInBrowser({
     } finally {
       await page.close().catch(() => {});
     }
-  });
+  }, { allowSessionRetry: false, phaseLabel: 'reset_link_browser' });
 }
 
 export async function runPasswordResetAcceptance({
@@ -925,9 +1028,117 @@ export async function runPasswordResetAcceptance({
   return result;
 }
 
+export async function runStep7PortalUiAcceptance({
+  apiBase,
+  frontendUrl,
+  chromium,
+  adminEmail,
+  adminPass,
+  advisorEmail,
+  advisorPass,
+  studentEmail,
+  studentPass,
+  qaGithubHandle,
+  developerScore,
+}) {
+  const retryEvents = [];
+  const { sawStagingApi, sawProdApi, uiErrors, uiApiFailures } = await openStagingUiSession(
+    chromium,
+    frontendUrl,
+    apiBase,
+    async (browser) => {
+      const errors = [];
+      const apiFailures = [];
+      let sawStg = false;
+      let sawPrd = false;
+      const context = await browser.newContext();
+      const page = await context.newPage();
+      page.on('pageerror', (e) => errors.push(e.message));
+      page.on('request', (req) => {
+        if (req.url().startsWith(apiBase)) sawStg = true;
+        if (req.url().includes('scholrboard.onrender.com')) sawPrd = true;
+      });
+      page.on('response', (res) => {
+        if (res.url().startsWith(apiBase) && res.status() >= 400) {
+          const pathname = new URL(res.url()).pathname;
+          const reqId = res.headers()['rndr-id'] || res.headers()['x-request-id'] || 'none';
+          apiFailures.push(`${res.request().method()} ${pathname} -> HTTP ${res.status()} (requestId=${reqId})`);
+        }
+      });
+
+      const onNavRetry = (evt) => retryEvents.push(evt);
+      try {
+        await navigateWithRetry(page, `${frontendUrl}/login/faculty`, { phaseLabel: 'step_7_faculty_login', onRetry: onNavRetry });
+        await page.locator('#faculty-login-email').waitFor({ state: 'visible', timeout: 15_000 });
+        await page.locator('#faculty-login-email').fill(advisorEmail);
+        await page.locator('#faculty-login-password').fill(advisorPass);
+        await page.getByRole('button', { name: 'Sign in' }).click();
+        await page.waitForURL((u) => u.pathname.startsWith('/faculty'), { timeout: 25_000 });
+        await navigateWithRetry(page, `${frontendUrl}/faculty/od-approvals`, { phaseLabel: 'step_7_faculty_od', onRetry: onNavRetry });
+        await page.getByRole('heading', { name: 'On-Duty (OD) Approvals' }).waitFor({ state: 'visible', timeout: 15_000 });
+
+        await page.evaluate(() => localStorage.clear());
+        await navigateWithRetry(page, `${frontendUrl}/login/admin`, { phaseLabel: 'step_7_admin_login', onRetry: onNavRetry });
+        await page.locator('#admin-login-email').waitFor({ state: 'visible', timeout: 15_000 });
+        await page.locator('#admin-login-email').fill(adminEmail);
+        await page.locator('#admin-login-password').fill(adminPass);
+        await page.getByRole('button', { name: 'Sign in' }).click();
+        await page.waitForURL((u) => u.pathname.startsWith('/admin'), { timeout: 25_000 });
+        await navigateWithRetry(page, `${frontendUrl}/admin/support`, { phaseLabel: 'step_7_admin_support', onRetry: onNavRetry });
+        await page.getByRole('heading', { name: /Support Management/i }).waitFor({ state: 'visible', timeout: 15_000 });
+
+        await page.evaluate(() => localStorage.clear());
+        await navigateWithRetry(page, `${frontendUrl}/login/student`, { phaseLabel: 'step_7_student_login', onRetry: onNavRetry });
+        await page.locator('#student-login-email').waitFor({ state: 'visible', timeout: 15_000 });
+        await page.locator('#student-login-email').fill(studentEmail);
+        await page.locator('#student-login-password').fill(studentPass);
+        await page.getByRole('button', { name: 'Sign in' }).click();
+        await page.waitForURL((u) => u.pathname.startsWith('/student'), { timeout: 25_000 });
+        const hasToken = await page.evaluate(() => Boolean(localStorage.getItem('scholrmind_token')));
+        assert(hasToken, 'Student UI login did not persist auth token in localStorage');
+
+        await navigateWithRetry(page, `${frontendUrl}/student/coding`, { phaseLabel: 'step_7_student_coding', onRetry: onNavRetry });
+        await page.locator('h1', { hasText: 'Coding Profiles' }).waitFor({ state: 'visible', timeout: 15_000 });
+        const ghCard = page.locator('.card').filter({ hasText: 'GitHub' }).first();
+        await ghCard.getByText(`@${qaGithubHandle}`, { exact: false }).waitFor({ state: 'visible', timeout: 10_000 });
+        await ghCard.getByText('Synced', { exact: true }).waitFor({ state: 'visible', timeout: 10_000 });
+
+        await navigateWithRetry(page, `${frontendUrl}/student/developer`, { phaseLabel: 'step_7_student_developer', onRetry: onNavRetry });
+        await page.locator('h1', { hasText: 'Developer Dashboard' }).waitFor({ state: 'visible', timeout: 15_000 });
+        const devText = await page.locator('body').innerText();
+        assert(!/GITHUB_TOKEN/i.test(devText), 'Developer Dashboard leaked GITHUB_TOKEN');
+        assert(!devText.includes('Partial Synchronization Notice'), 'Developer Dashboard unexpectedly showed Partial Synchronization Notice after SYNCED');
+        assert(devText.includes(String(developerScore)), `Developer Dashboard missing refreshed score ${developerScore}`);
+        assert(devText.includes('Last full sync:'), 'Developer Dashboard missing Last full sync timestamp');
+        assert(/GitHub:\s*[1-9]\d*%/.test(devText), 'Developer Dashboard missing non-zero GitHub weight percentage');
+
+        await verifyDashboardRecommendationsUi(
+          page,
+          () => navigateWithRetry(page, `${frontendUrl}/student`, { phaseLabel: 'step_7_student_dashboard', onRetry: onNavRetry }),
+          { phaseLabel: 'step_7_student_dashboard_recommendations' }
+        );
+        return { sawStagingApi: sawStg, sawProdApi: sawPrd, uiErrors: errors, uiApiFailures: apiFailures };
+      } finally {
+        await context.close().catch(() => {});
+      }
+    },
+    { allowSessionRetry: true, onRetry: (evt) => retryEvents.push(evt), phaseLabel: 'step_7_portal_ui_session' }
+  );
+  assert(
+    sawStagingApi && !sawProdApi && uiErrors.length === 0 && uiApiFailures.length === 0,
+    `UI portal check failed (staging=${sawStagingApi}, prod=${sawProdApi}, pageErrors=${uiErrors.length}, apiFailures=${JSON.stringify(uiApiFailures)})`
+  );
+  return { sawStagingApi, sawProdApi, uiErrors, uiApiFailures, retryEvents };
+}
+
 export async function runAcceptance() {
   const resetOnly = process.argv.includes('--reset-only');
   const recommendationsOnly = process.argv.includes('--recommendations-only');
+  const uiOnly = process.argv.includes('--ui-only');
+  const activeTargetedModes = [resetOnly, recommendationsOnly, uiOnly].filter(Boolean);
+  if (activeTargetedModes.length > 1) {
+    throw new Error('Specify only one targeted mode flag (--ui-only, --reset-only, or --recommendations-only)');
+  }
   const triggerReset = process.argv.includes('--trigger-reset') || process.argv.includes('--interactive-reset') || resetOnly;
   const interactiveReset = process.argv.includes('--interactive-reset') || (resetOnly && process.stdin.isTTY);
   const skipRestore = process.argv.includes('--no-restore');
@@ -948,15 +1159,53 @@ export async function runAcceptance() {
 
   const requiredCreds = (resetOnly || recommendationsOnly)
     ? { studentEmail, studentPass }
-    : { adminEmail, advisorEmail, coordinatorEmail, studentEmail, adminPass, advisorPass, coordinatorPass, studentPass };
+    : uiOnly
+      ? { adminEmail, advisorEmail, studentEmail, adminPass, advisorPass, studentPass }
+      : { adminEmail, advisorEmail, coordinatorEmail, studentEmail, adminPass, advisorPass, coordinatorPass, studentPass };
   for (const [k, v] of Object.entries(requiredCreds)) {
     if (!v) throw new Error(`Missing required QA acceptance credential env: ${k}`);
   }
 
   const ts = Date.now();
-  const report = { ts, mode: resetOnly ? 'reset-only' : recommendationsOnly ? 'recommendations-only' : 'full', checks: {} };
+  const report = { ts, mode: resetOnly ? 'reset-only' : recommendationsOnly ? 'recommendations-only' : uiOnly ? 'ui-only' : 'full', checks: {} };
   const pwUrl = pathToFileURL(path.resolve(process.cwd(), 'testing/node_modules/playwright/index.mjs')).href;
   const { chromium } = await import(pwUrl);
+
+  if (uiOnly) {
+    const student = await loginRole(apiBase, studentEmail, studentPass, 'student');
+    const preProfileRes = assertApiStatus(
+      await apiCall(apiBase, '/profile/me', { token: student.token }),
+      200,
+      'Fetch student profile for --ui-only baseline failed'
+    );
+    const profile = preProfileRes.json?.profile;
+    const qaGithubHandle = (process.env.QA_GITHUB_USERNAME || profile?.codingStats?.profiles?.github || '').trim();
+    assert(Boolean(qaGithubHandle), 'QA student missing linked GitHub handle in /profile/me; run GitHub sync before --ui-only');
+    const ghSnapshot = assertGithubSyncedProfile(profile, null, preProfileRes.requestId || 'ui-only-profile');
+    report.checks.githubSyncedBaseline = { handle: qaGithubHandle, ...ghSnapshot };
+    logStepPass('7-precheck', `Verified existing synced GitHub snapshot for @${qaGithubHandle} (developerScore=${ghSnapshot.developerScore}, read-only)`);
+
+    const uiResult = await runStep7PortalUiAcceptance({
+      apiBase,
+      frontendUrl,
+      chromium,
+      adminEmail,
+      adminPass,
+      advisorEmail,
+      advisorPass,
+      studentEmail,
+      studentPass,
+      qaGithubHandle,
+      developerScore: ghSnapshot.developerScore,
+    });
+    report.checks.facultyAdminPortalUi = 'PASS';
+    report.checks.studentGithubDeveloperUi = 'PASS';
+    report.checks.studentDashboardRecommendationsUi = 'PASS';
+    report.checks.uiRetriesObserved = uiResult.retryEvents.length;
+    logStepPass('7/8', `Standalone --ui-only passed (Faculty, Admin & Student portals + Developer Score + Dashboard AI Smart Suggestions; retries=${uiResult.retryEvents.length})`);
+    console.log(JSON.stringify(report, null, 2));
+    return;
+  }
 
   if (recommendationsOnly) {
     const student = await loginRole(apiBase, studentEmail, studentPass, 'student');
@@ -985,7 +1234,7 @@ export async function runAcceptance() {
           }
         });
 
-        await page.goto(`${frontendUrl}/login/student`, { waitUntil: 'domcontentloaded' });
+        await navigateWithRetry(page, `${frontendUrl}/login/student`, { phaseLabel: 'recommendations_only_login' });
         await page.locator('#student-login-email').waitFor({ state: 'visible', timeout: 15_000 });
         await page.locator('#student-login-email').fill(studentEmail);
         await page.locator('#student-login-password').fill(studentPass);
@@ -1331,86 +1580,24 @@ export async function runAcceptance() {
   logStepPass('6b/8', `Dashboard AI recommendations API (${report.checks.dashboardRecommendationsApi.count} array items, degraded=${report.checks.dashboardRecommendationsApi.degraded})`);
 
   // 7. Browser UI check on Admin, Faculty & Student portals (incl. Coding/Developer Score & Dashboard AI Smart Suggestions)
-  const { sawStagingApi, sawProdApi, uiErrors, uiApiFailures } = await openStagingUiSession(chromium, frontendUrl, apiBase, async (browser) => {
-    const errors = [];
-    const apiFailures = [];
-    let sawStg = false;
-    let sawPrd = false;
-    const context = await browser.newContext();
-    const page = await context.newPage();
-    page.on('pageerror', (e) => errors.push(e.message));
-    page.on('request', (req) => {
-      if (req.url().startsWith(apiBase)) sawStg = true;
-      if (req.url().includes('scholrboard.onrender.com')) sawPrd = true;
-    });
-    page.on('response', (res) => {
-      if (res.url().startsWith(apiBase) && res.status() >= 400) {
-        const pathname = new URL(res.url()).pathname;
-        const reqId = res.headers()['rndr-id'] || res.headers()['x-request-id'] || 'none';
-        apiFailures.push(`${res.request().method()} ${pathname} -> HTTP ${res.status()} (requestId=${reqId})`);
-      }
-    });
-
-    try {
-      await page.goto(`${frontendUrl}/login/faculty`, { waitUntil: 'domcontentloaded' });
-      await page.locator('#faculty-login-email').waitFor({ state: 'visible', timeout: 15_000 });
-      await page.locator('#faculty-login-email').fill(advisorEmail);
-      await page.locator('#faculty-login-password').fill(advisorPass);
-      await page.getByRole('button', { name: 'Sign in' }).click();
-      await page.waitForURL((u) => u.pathname.startsWith('/faculty'), { timeout: 25_000 });
-      await page.goto(`${frontendUrl}/faculty/od-approvals`, { waitUntil: 'domcontentloaded' });
-      await page.getByRole('heading', { name: 'On-Duty (OD) Approvals' }).waitFor({ state: 'visible', timeout: 15_000 });
-
-      await page.evaluate(() => localStorage.clear());
-      await page.goto(`${frontendUrl}/login/admin`, { waitUntil: 'domcontentloaded' });
-      await page.locator('#admin-login-email').waitFor({ state: 'visible', timeout: 15_000 });
-      await page.locator('#admin-login-email').fill(adminEmail);
-      await page.locator('#admin-login-password').fill(adminPass);
-      await page.getByRole('button', { name: 'Sign in' }).click();
-      await page.waitForURL((u) => u.pathname.startsWith('/admin'), { timeout: 25_000 });
-      await page.goto(`${frontendUrl}/admin/support`, { waitUntil: 'domcontentloaded' });
-      await page.getByRole('heading', { name: /Support Management/i }).waitFor({ state: 'visible', timeout: 15_000 });
-
-      await page.evaluate(() => localStorage.clear());
-      await page.goto(`${frontendUrl}/login/student`, { waitUntil: 'domcontentloaded' });
-      await page.locator('#student-login-email').waitFor({ state: 'visible', timeout: 15_000 });
-      await page.locator('#student-login-email').fill(studentEmail);
-      await page.locator('#student-login-password').fill(studentPass);
-      await page.getByRole('button', { name: 'Sign in' }).click();
-      await page.waitForURL((u) => u.pathname.startsWith('/student'), { timeout: 25_000 });
-      await page.goto(`${frontendUrl}/student/coding`, { waitUntil: 'domcontentloaded' });
-      await page.locator('h1', { hasText: 'Coding Profiles' }).waitFor({ state: 'visible', timeout: 15_000 });
-      const ghCard = page.locator('.card').filter({ hasText: 'GitHub' }).first();
-      await ghCard.getByText(`@${qaGithubHandle}`, { exact: false }).waitFor({ state: 'visible', timeout: 10_000 });
-      await ghCard.getByText('Synced', { exact: true }).waitFor({ state: 'visible', timeout: 10_000 });
-
-      await page.goto(`${frontendUrl}/student/developer`, { waitUntil: 'domcontentloaded' });
-      await page.locator('h1', { hasText: 'Developer Dashboard' }).waitFor({ state: 'visible', timeout: 15_000 });
-      const devText = await page.locator('body').innerText();
-      assert(!/GITHUB_TOKEN/i.test(devText), 'Developer Dashboard leaked GITHUB_TOKEN');
-      assert(!devText.includes('Partial Synchronization Notice'), 'Developer Dashboard unexpectedly showed Partial Synchronization Notice after SYNCED');
-      assert(devText.includes(String(report.checks.githubSync.developerScore)), `Developer Dashboard missing refreshed score ${report.checks.githubSync.developerScore}`);
-      assert(devText.includes('Last full sync:'), 'Developer Dashboard missing Last full sync timestamp');
-      assert(/GitHub:\s*[1-9]\d*%/.test(devText), 'Developer Dashboard missing non-zero GitHub weight percentage');
-
-      await verifyDashboardRecommendationsUi(
-        page,
-        () => page.goto(`${frontendUrl}/student`, { waitUntil: 'domcontentloaded' }),
-        { phaseLabel: 'step_7_student_dashboard_recommendations' }
-      );
-      return { sawStagingApi: sawStg, sawProdApi: sawPrd, uiErrors: errors, uiApiFailures: apiFailures };
-    } finally {
-      await context.close().catch(() => {});
-    }
+  const step7UiResult = await runStep7PortalUiAcceptance({
+    apiBase,
+    frontendUrl,
+    chromium,
+    adminEmail,
+    adminPass,
+    advisorEmail,
+    advisorPass,
+    studentEmail,
+    studentPass,
+    qaGithubHandle,
+    developerScore: report.checks.githubSync.developerScore,
   });
-  assert(
-    sawStagingApi && !sawProdApi && uiErrors.length === 0 && uiApiFailures.length === 0,
-    `UI portal check failed (staging=${sawStagingApi}, prod=${sawProdApi}, pageErrors=${uiErrors.length}, apiFailures=${JSON.stringify(uiApiFailures)})`
-  );
   report.checks.facultyAdminPortalUi = 'PASS';
   report.checks.studentGithubDeveloperUi = 'PASS';
   report.checks.studentDashboardRecommendationsUi = 'PASS';
-  logStepPass('7/8', 'Faculty, Admin & Student (Coding, Developer Score & Dashboard AI Recommendations) UI -> staging API with 0 prod calls and 0 errors');
+  report.checks.uiRetriesObserved = step7UiResult.retryEvents.length;
+  logStepPass('7/8', `Faculty, Admin & Student (Coding, Developer Score & Dashboard AI Recommendations) UI -> staging API with 0 prod calls and 0 errors (retries=${step7UiResult.retryEvents.length})`);
 
   // 8. Allowlisted student password-reset delivery & optional browser reset-link consumption (+ restore)
   const resetResult = await runPasswordResetAcceptance({
