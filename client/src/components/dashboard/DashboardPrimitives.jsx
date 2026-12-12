@@ -103,7 +103,7 @@ export function DashboardCard({
   bodyClassName = ''
 }) {
   return (
-    <div className={`card p-5 gpu-accelerated ${className}`}>
+    <div className={`card p-5 gpu-accelerated min-w-0 ${className}`}>
       {(title || Icon || headerAction) && (
         <div className="flex items-center justify-between gap-2 mb-4 pb-2 border-b" style={{ borderColor: 'var(--border-color)' }}>
           <div className="flex items-center gap-2.5 font-semibold text-sm" style={{ color: 'var(--text-primary)' }}>
@@ -304,7 +304,7 @@ export function ProgressChecklist({ profile, analytics, ticketsCount = 0 }) {
             <Link
               key={task.id}
               to={task.to}
-              className={`p-3 rounded-lg border transition-all flex items-start gap-3 hover:-translate-y-0.5 ${
+              className={`p-3 rounded-lg border transition-all flex items-start gap-3 min-w-0 hover:-translate-y-0.5 ${
                 task.done ? 'bg-emerald-500/5 border-emerald-500/20' : 'hover:border-blue-500/40'
               }`}
               style={{ background: task.done ? undefined : 'var(--bg-medium)', borderColor: task.done ? undefined : 'var(--border-color)' }}

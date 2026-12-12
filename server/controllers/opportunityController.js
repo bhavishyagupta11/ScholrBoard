@@ -82,6 +82,9 @@ export const createOpportunity = async (req, res) => {
       opportunity,
     });
   } catch (error) {
+    if (error.name === 'ValidationError') {
+      return res.status(400).json({ success: false, message: 'Invalid opportunity', errors: Object.values(error.errors).map(field => field.message) });
+    }
     console.error('createOpportunity error:', error);
     return res.status(500).json({ success: false, message: 'Failed to create opportunity' });
   }
@@ -204,10 +207,11 @@ export const updateOpportunity = async (req, res) => {
         const baseElig = existing.eligibility?.toObject ? existing.eligibility.toObject() : (existing.eligibility || {});
         existing.eligibility = {
           ...baseElig,
-          ...(eligibility.minCGPA !== undefined && { minCGPA: Number(eligibility.minCGPA) || 0 }),
-          ...(eligibility.maxActiveBacklogs !== undefined && { maxActiveBacklogs: Number(eligibility.maxActiveBacklogs) || 0 }),
+          ...(eligibility.minCGPA !== undefined && { minCGPA: eligibility.minCGPA === '' ? null : eligibility.minCGPA }),
+          ...(eligibility.maxActiveBacklogs !== undefined && { maxActiveBacklogs: eligibility.maxActiveBacklogs === '' ? null : eligibility.maxActiveBacklogs }),
           ...(eligibility.minSemester !== undefined && { minSemester: Number(eligibility.minSemester) || 1 }),
-          ...(eligibility.passingYear !== undefined && { passingYear: Number(eligibility.passingYear) || baseElig.passingYear || 2026 }),
+          ...Object.fromEntries(['passingYear', 'minAttendance', 'gpaScale', 'gpaThresholds']
+            .filter(key => eligibility[key] !== undefined).map(key => [key, eligibility[key]])),
           ...(eligibility.eligibleDepartments !== undefined && {
             eligibleDepartments: Array.isArray(eligibility.eligibleDepartments)
               ? eligibility.eligibleDepartments.map((d) => String(d).trim().toUpperCase()).filter(Boolean)
@@ -382,9 +386,13 @@ export const getMatchingOpportunities = async (req, res) => {
       if (!deadlineEval.isOpenForApplication) {
         plainOp.isEligible = false;
         plainOp.ineligibilityReason = deadlineEval.reason || 'Application deadline has passed';
+        plainOp.advisoryVerificationPending = false;
+        plainOp.pendingVerificationFields = [];
       } else {
         plainOp.isEligible = evaluation.eligible;
         plainOp.ineligibilityReason = evaluation.reason;
+        plainOp.advisoryVerificationPending = Boolean(evaluation.advisoryVerificationPending);
+        plainOp.pendingVerificationFields = evaluation.pendingVerificationFields || [];
       }
 
       return plainOp;

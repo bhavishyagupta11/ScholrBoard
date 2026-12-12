@@ -4,10 +4,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loginViaUI, loadTestUsers } from '../helpers/auth.js';
+import { ensureArtifactDirs } from '../helpers/artifactPaths.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const REPORT_JSON_PATH = 'C:\\Users\\Sbhav\\.gemini\\antigravity\\brain\\130c8d93-91db-40e6-86d1-4bf98d79b24a\\logs\\accessibility_report.json';
-const REPORT_MD_PATH = 'C:\\Users\\Sbhav\\.gemini\\antigravity\\brain\\130c8d93-91db-40e6-86d1-4bf98d79b24a\\logs\\accessibility_report.md';
+const { logsDir } = ensureArtifactDirs('accessibility');
+const REPORT_JSON_PATH = path.join(logsDir, 'accessibility_report.json');
+const REPORT_MD_PATH = path.join(logsDir, 'accessibility_report.md');
 
 test.describe('Axe-Core Accessibility Audits', () => {
   const auditResults = {};

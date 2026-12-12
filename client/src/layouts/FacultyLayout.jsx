@@ -1,12 +1,17 @@
 import { useState, useEffect } from 'react';
-import { NavLink, Outlet, useNavigate } from 'react-router-dom';
+import { NavLink, useNavigate } from 'react-router-dom';
 import { ClipboardList, Users, BarChart3, LogOut, UserSquare2, Calendar, LifeBuoy, X } from 'lucide-react';
 import { Topbar } from '../components/Topbar.jsx';
+import { RouteOutlet } from '../components/RouteBoundary.jsx';
+import { prefetchRoleRoutes, prefetchRoutePath } from '../routes/routeRegistry.js';
+import { scheduleIdlePrefetch } from '../utils/routeLoader.js';
 import { useAuth } from '../contexts/AuthContext.jsx';
 
 export function FacultyLayout() {
 	const navigate = useNavigate();
 	const { logout, user } = useAuth();
+
+	useEffect(() => scheduleIdlePrefetch(() => prefetchRoleRoutes('faculty')), []);
 	const isCoordinator = (user?.role === 'faculty' && user?.facultyLevel === 'coordinator');
 	const prefix = '/faculty';
 	
@@ -52,7 +57,7 @@ export function FacultyLayout() {
 			{/* Sidebar */}
 			<aside 
 				className={`sidebar-panel flex flex-col p-6 border-r md:h-screen md:sticky md:top-0
-					fixed inset-y-0 left-0 z-50 w-[260px] md:w-auto md:translate-x-0 md:z-20 transition-all duration-300
+					fixed inset-y-0 left-0 z-50 w-[260px] md:w-auto md:translate-x-0 md:z-20 transition-all duration-150
 					${isMobileOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0'}
 					${isCollapsed ? 'md:w-20 md:p-4' : 'md:w-[280px]'}
 				`}
@@ -85,32 +90,32 @@ export function FacultyLayout() {
 
 				{/* Nav Links */}
 				<nav onClick={(event) => { if (event.target.closest('a')) setIsMobileOpen(false); }} className="flex flex-col space-y-1.5 overflow-y-auto flex-grow custom-scrollbar">
-					<NavLink to={prefix} end className={navLinkClass} title={isCollapsed ? 'Dashboard' : ''}>
+					<NavLink to={prefix} end onMouseEnter={() => prefetchRoutePath(prefix)} onFocus={() => prefetchRoutePath(prefix)} onPointerDown={() => prefetchRoutePath(prefix)} className={navLinkClass} title={isCollapsed ? 'Dashboard' : ''}>
 						<BarChart3 size={20} className="flex-shrink-0"/>
 						<span className={isCollapsed ? 'md:hidden' : 'inline-block'}>Dashboard</span>
 					</NavLink>
 					
-					<NavLink to={`${prefix}/approvals`} className={navLinkClass} title={isCollapsed ? 'Activity Approvals' : ''}>
+					<NavLink to={`${prefix}/approvals`} onMouseEnter={() => prefetchRoutePath(`${prefix}/approvals`)} onFocus={() => prefetchRoutePath(`${prefix}/approvals`)} onPointerDown={() => prefetchRoutePath(`${prefix}/approvals`)} className={navLinkClass} title={isCollapsed ? 'Activity Approvals' : ''}>
 						<ClipboardList size={20} className="flex-shrink-0"/>
 						<span className={isCollapsed ? 'md:hidden' : 'inline-block'}>Activity Approvals</span>
 					</NavLink>
 
-					<NavLink to="/faculty/od-approvals" className={navLinkClass} title={isCollapsed ? 'OD Approvals' : ''}>
+					<NavLink to="/faculty/od-approvals" onMouseEnter={() => prefetchRoutePath('/faculty/od-approvals')} onFocus={() => prefetchRoutePath('/faculty/od-approvals')} onPointerDown={() => prefetchRoutePath('/faculty/od-approvals')} className={navLinkClass} title={isCollapsed ? 'OD Approvals' : ''}>
 						<Calendar size={20} className="flex-shrink-0"/>
 						<span className={isCollapsed ? 'md:hidden' : 'inline-block'}>OD Approvals</span>
 					</NavLink>
 					
-					<NavLink to={`${prefix}/students`} className={navLinkClass} title={isCollapsed ? 'Student Tracker' : ''}>
+					<NavLink to={`${prefix}/students`} onMouseEnter={() => prefetchRoutePath(`${prefix}/students`)} onFocus={() => prefetchRoutePath(`${prefix}/students`)} onPointerDown={() => prefetchRoutePath(`${prefix}/students`)} className={navLinkClass} title={isCollapsed ? 'Student Tracker' : ''}>
 						<Users size={20} className="flex-shrink-0"/>
 						<span className={isCollapsed ? 'md:hidden' : 'inline-block'}>Student Tracker</span>
 					</NavLink>
 					
-					<NavLink to="/faculty/mentor" className={navLinkClass} title={isCollapsed ? 'Student 360°' : ''}>
+					<NavLink to="/faculty/mentor" onMouseEnter={() => prefetchRoutePath('/faculty/mentor')} onFocus={() => prefetchRoutePath('/faculty/mentor')} onPointerDown={() => prefetchRoutePath('/faculty/mentor')} className={navLinkClass} title={isCollapsed ? 'Student 360°' : ''}>
 						<UserSquare2 size={20} className="flex-shrink-0"/>
 						<span className={isCollapsed ? 'md:hidden' : 'inline-block'}>Student 360°</span>
 					</NavLink>
 
-					<NavLink to={`${prefix}/support`} className={navLinkClass} title={isCollapsed ? 'Support' : ''}>
+					<NavLink to={`${prefix}/support`} onMouseEnter={() => prefetchRoutePath(`${prefix}/support`)} onFocus={() => prefetchRoutePath(`${prefix}/support`)} onPointerDown={() => prefetchRoutePath(`${prefix}/support`)} className={navLinkClass} title={isCollapsed ? 'Support' : ''}>
 						<LifeBuoy size={20} className="flex-shrink-0"/>
 						<span className={isCollapsed ? 'md:hidden' : 'inline-block'}>Support</span>
 					</NavLink>
@@ -133,7 +138,7 @@ export function FacultyLayout() {
 			<div className="flex flex-col min-h-screen min-w-0">
 				<Topbar onMenuClick={toggleSidebar} />
 				<main className="flex-1 p-6">
-					<Outlet />
+					<RouteOutlet skeletonLabel="Loading faculty workspace..." />
 				</main>
 			</div>
 		</div>

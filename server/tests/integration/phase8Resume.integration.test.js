@@ -513,6 +513,16 @@ test('Integration 8.8: Certificate extraction failure persists retryable subdocu
     assert.strictEqual(profileAfterRetry.certifications.length, 1, 'Retry must reuse slot rather than duplicate');
     assert.strictEqual(profileAfterRetry.certifications[0].extractionStatus, 'succeeded');
     assert.strictEqual(profileAfterRetry.certifications[0].title, 'AWS Certified Developer');
+    process.env.DISABLE_TEST_AI_FALLBACK = 'true';
+    setGeminiClientFactoryForTest(() => { throw new Error('Controlled upstream failure'); });
+    let retryCode;
+    await extractCertificate({ user:testUserA, body:{ fileUrl, mimeType:'application/pdf', certificationId:failJson.certificationId } },
+      { status(c){retryCode=c;return this;}, json(){} });
+    assert.ok(retryCode >= 500);
+    const preserved = await Profile.findOne({userId:testUserA._id});
+    assert.equal(preserved.certifications.length,1);
+    assert.equal(preserved.certifications[0].extractionStatus,'succeeded');
+    assert.equal(preserved.certifications[0].title,'AWS Certified Developer');
   } finally {
     process.env.NODE_ENV = 'test';
     setGeminiClientFactoryForTest(null);

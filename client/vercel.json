@@ -1,3 +1,8 @@
 {
+  "git": {
+    "deploymentEnabled": {
+      "release/v14-stabilization": false
+    }
+  },
   "rewrites": [{ "source": "/(.*)", "destination": "/index.html" }]
 }

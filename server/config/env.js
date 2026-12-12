@@ -1,4 +1,22 @@
 import dotenv from 'dotenv';
+import {
+  DEPRECATED_GEMINI_MODELS,
+  DEFAULT_GEMINI_PRIMARY_MODEL,
+  DEFAULT_GEMINI_FALLBACK_MODELS,
+} from './geminiModels.js';
+import { getCloudinaryFolderRoot } from '../utils/cloudinaryFolder.js';
+import {
+  inspectEmailAllowlist,
+  validateStagingEmailAllowlist,
+} from '../utils/emailAllowlist.js';
+
+export {
+  DEPRECATED_GEMINI_MODELS,
+  DEFAULT_GEMINI_PRIMARY_MODEL,
+  DEFAULT_GEMINI_FALLBACK_MODELS,
+  getCloudinaryFolderRoot,
+  validateStagingEmailAllowlist,
+};
 
 dotenv.config({ path: new URL('../.env', import.meta.url) });
 
@@ -40,17 +58,9 @@ export function validateWeights(weights, label = 'Methodology') {
 }
 
 // ─── STARTUP GEMINI MODEL VALIDATION (V13 Part 16 & Part 27 Phase 1) ─────────
-const DEPRECATED_GEMINI_MODELS = new Set([
-  'gemini-1.5-flash',
-  'gemini-1.5-pro',
-  'gemini-2.0-flash',
-  'gemini-3.5-flash', // Deprecated per Google docs: auto-routed to gemini-3.6-flash
-  'gemini-flash-lite-latest',
-]);
-
 export function validateGeminiModels() {
-  const primary = (process.env.GEMINI_PRIMARY_MODEL || 'gemini-3.8-flash').trim();
-  const fallbacks = (process.env.GEMINI_FALLBACK_MODELS || 'gemini-3.6-flash,gemini-3.5-flash-lite')
+  const primary = (process.env.GEMINI_PRIMARY_MODEL || DEFAULT_GEMINI_PRIMARY_MODEL).trim();
+  const fallbacks = (process.env.GEMINI_FALLBACK_MODELS || DEFAULT_GEMINI_FALLBACK_MODELS)
     .split(',')
     .map((m) => m.trim())
     .filter(Boolean);
@@ -87,11 +97,11 @@ export async function verifyGeminiModelsLive() {
     const data = await res.json();
     const available = new Set((data.models || []).map((m) => m.name.replace('models/', '')));
 
-    const primary = (process.env.GEMINI_PRIMARY_MODEL || 'gemini-3.8-flash').trim();
-    const fallbacks = (process.env.GEMINI_FALLBACK_MODELS || 'gemini-3.6-flash,gemini-3.5-flash-lite')
+    const primary = (process.env.GEMINI_PRIMARY_MODEL || DEFAULT_GEMINI_PRIMARY_MODEL).trim();
+    const fallbacks = (process.env.GEMINI_FALLBACK_MODELS || DEFAULT_GEMINI_FALLBACK_MODELS)
       .split(',')
       .map((m) => m.trim())
-      .filter(Boolean);
+      .filter((m) => Boolean(m) && !DEPRECATED_GEMINI_MODELS.has(m));
 
     const primaryStatus = available.has(primary) ? 'VALID' : 'NOT_FOUND';
     console.log(`[startup] GEMINI primary: ${primary} (${primaryStatus})`);
@@ -148,17 +158,40 @@ export function logEnvPresence() {
     'CLOUDINARY_API_KEY',
     'CLOUDINARY_API_SECRET',
     'RESEND_API_KEY',
+    'CLOUDINARY_FOLDER_PREFIX',
+    'EMAIL_ALLOWED_RECIPIENTS',
+    'ADMIN_CONTACT_EMAIL',
+    'ACADEMIC_VERIFICATION_ENFORCEMENT',
+    'DOCUMENT_ERASURE_ENABLED',
   ];
 
   const summary = {};
   for (const k of keysToInspect) {
     if (k === 'NODE_ENV' || k === 'PORT' || k === 'GEMINI_PRIMARY_MODEL') {
       summary[k] = process.env[k] || 'unset';
+    } else if (k === 'CLOUDINARY_FOLDER_PREFIX') {
+      summary[k] = getCloudinaryFolderRoot();
+    } else if (k === 'EMAIL_ALLOWED_RECIPIENTS') {
+      const allowlist = inspectEmailAllowlist();
+      if (allowlist.valid) {
+        summary[k] = `PRESENT(${allowlist.recipients.size})`;
+      } else if (allowlist.status === 'missing') {
+        summary[k] = 'UNSET';
+      } else {
+        summary[k] = allowlist.status.toUpperCase();
+      }
+    } else if (k === 'ADMIN_CONTACT_EMAIL') {
+      summary[k] = process.env.ADMIN_CONTACT_EMAIL?.trim() ? 'PRESENT' : 'DEFAULT';
+    } else if (k === 'ACADEMIC_VERIFICATION_ENFORCEMENT') {
+      summary[k] = process.env.ACADEMIC_VERIFICATION_ENFORCEMENT === 'advisory' ? 'advisory' : 'enforced';
+    } else if (k === 'DOCUMENT_ERASURE_ENABLED') {
+      summary[k] = process.env.DOCUMENT_ERASURE_ENABLED === 'true' ? 'true' : 'paused';
     } else {
       summary[k] = process.env[k] ? 'PRESENT' : 'UNSET';
     }
   }
   console.log('[STARTUP] Environment Presence Summary:', JSON.stringify(summary));
+  return summary;
 }
 
 // Execute startup validations (fail-fast on fatal misconfiguration)
@@ -167,8 +200,9 @@ try {
   validateWeights(PLACEMENT_V2_NOMINAL_WEIGHTS, 'Placement Readiness v2');
   validateGeminiModels();
   if (process.env.NODE_ENV !== 'test') {
-    validateCloudinaryConfig();
     logEnvPresence();
+    validateCloudinaryConfig();
+    validateStagingEmailAllowlist();
     if (process.env.GEMINI_API_KEY) {
       verifyGeminiModelsLive().catch((err) => {
         console.warn('[startup] verifyGeminiModelsLive error:', err.message);

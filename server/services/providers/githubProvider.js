@@ -22,18 +22,41 @@ const fetchJson = async (url, token, retries = 2) => {
       const timeout = setTimeout(() => controller.abort(), 8000);
       const res = await fetch(url, { headers, signal: controller.signal }).finally(() => clearTimeout(timeout));
       
+      if (res.status === 401) {
+        throw Object.assign(new Error('GitHub provider authorization rejected'), {
+          statusCode: 503,
+          code: 'TOKEN_REJECTED',
+        });
+      }
       if (res.status === 404) {
-        throw new Error('profile not found');
+        throw Object.assign(new Error('profile not found'), { statusCode: 404, code: 'INVALID_HANDLE' });
       }
       if (res.status === 429) {
-        throw new Error('rate limit exceeded');
+        throw Object.assign(new Error('rate limit exceeded'), { statusCode: 429, code: 'RATE_LIMITED' });
+      }
+      if (res.status === 403) {
+        const remaining = res.headers?.get?.('x-ratelimit-remaining');
+        const bodyText = typeof res.text === 'function' ? await res.text().catch(() => '') : '';
+        if (remaining === '0' || /rate limit/i.test(bodyText)) {
+          throw Object.assign(new Error('rate limit exceeded'), { statusCode: 429, code: 'RATE_LIMITED' });
+        }
+        throw Object.assign(new Error('API error (403)'), { statusCode: 502, code: 'INSUFFICIENT_PERMISSIONS' });
       }
       if (!res.ok) {
-        throw new Error(`API error (${res.status})`);
+        throw Object.assign(new Error(`API error (${res.status})`), { statusCode: res.status >= 500 ? 503 : 502, code: 'PROVIDER_OUTAGE' });
       }
       return await res.json();
     } catch (err) {
-      if (attempt === retries || err.message === 'profile not found' || err.message === 'rate limit exceeded') {
+      if (err.name === 'AbortError') {
+        if (attempt === retries) {
+          throw Object.assign(new Error('GitHub API request timed out'), { statusCode: 504, code: 'TIMEOUT' });
+        }
+      } else if (
+        attempt === retries ||
+        err.message === 'profile not found' ||
+        err.message === 'rate limit exceeded' ||
+        err.code === 'TOKEN_REJECTED'
+      ) {
         throw err;
       }
       // Delay before retry
@@ -70,20 +93,30 @@ export const fetchGraphQL = async (query, variables, token, retries = 2) => {
       }).finally(() => clearTimeout(timeout));
 
       if (res.status === 401 || res.status === 403) {
-        const errorText = await res.text().catch(() => '');
-        if (errorText.toLowerCase().includes('rate limit')) {
-          throw new Error('rate limit exceeded');
+        const remaining = res.headers?.get?.('x-ratelimit-remaining');
+        const errorText = typeof res.text === 'function' ? await res.text().catch(() => '') : '';
+        if (remaining === '0' || errorText.toLowerCase().includes('rate limit')) {
+          throw Object.assign(new Error('rate limit exceeded'), { statusCode: 429, code: 'RATE_LIMITED' });
         }
-        throw new Error('GitHub authentication failed or token expired');
+        if (res.status === 401 || /bad credentials/i.test(errorText)) {
+          throw Object.assign(new Error('GitHub authentication failed or token expired'), {
+            statusCode: 503,
+            code: 'TOKEN_REJECTED',
+          });
+        }
+        throw Object.assign(new Error('GitHub GraphQL permissions are insufficient for extended analytics'), {
+          statusCode: 502,
+          code: 'INSUFFICIENT_PERMISSIONS',
+        });
       }
       if (res.status === 404) {
-        throw new Error('profile not found');
+        throw Object.assign(new Error('profile not found'), { statusCode: 404, code: 'INVALID_HANDLE' });
       }
       if (res.status === 429) {
-        throw new Error('rate limit exceeded');
+        throw Object.assign(new Error('rate limit exceeded'), { statusCode: 429, code: 'RATE_LIMITED' });
       }
       if (!res.ok) {
-        throw new Error(`API error (${res.status})`);
+        throw Object.assign(new Error(`API error (${res.status})`), { statusCode: res.status >= 500 ? 503 : 502, code: 'PROVIDER_OUTAGE' });
       }
 
       const json = await res.json();
@@ -91,24 +124,38 @@ export const fetchGraphQL = async (query, variables, token, retries = 2) => {
         const firstError = json.errors[0];
         const msg = String(firstError.message || '');
         if (firstError.type === 'NOT_FOUND' || msg.includes('Could not resolve to a User')) {
-          throw new Error('profile not found');
+          throw Object.assign(new Error('profile not found'), { statusCode: 404, code: 'INVALID_HANDLE' });
         }
         if (firstError.type === 'RATE_LIMITED' || msg.toLowerCase().includes('rate limit')) {
-          throw new Error('rate limit exceeded');
+          throw Object.assign(new Error('rate limit exceeded'), { statusCode: 429, code: 'RATE_LIMITED' });
+        }
+        if (firstError.type === 'INSUFFICIENT_SCOPES' || firstError.type === 'FORBIDDEN') {
+          throw Object.assign(new Error('GitHub GraphQL permissions are insufficient for extended analytics'), {
+            statusCode: 502,
+            code: 'INSUFFICIENT_PERMISSIONS',
+          });
         }
         throw new Error(sanitizeErrorMessage(`GraphQL error: ${msg}`, token));
       }
 
       return json.data;
     } catch (err) {
+      const normalizedErr = err.name === 'AbortError'
+        ? Object.assign(new Error('GitHub GraphQL request timed out'), { statusCode: 504, code: 'TIMEOUT' })
+        : err;
       if (
         attempt === retries ||
-        err.message === 'profile not found' ||
-        err.message === 'rate limit exceeded' ||
-        err.message.includes('authentication failed') ||
-        err.message.includes('required for GraphQL')
+        normalizedErr.message === 'profile not found' ||
+        normalizedErr.message === 'rate limit exceeded' ||
+        normalizedErr.code === 'TOKEN_REJECTED' ||
+        normalizedErr.code === 'INSUFFICIENT_PERMISSIONS' ||
+        normalizedErr.message.includes('authentication failed') ||
+        normalizedErr.message.includes('required for GraphQL')
       ) {
-        throw new Error(sanitizeErrorMessage(err.message, token));
+        throw Object.assign(new Error(sanitizeErrorMessage(normalizedErr.message, token)), {
+          statusCode: normalizedErr.statusCode,
+          code: normalizedErr.code,
+        });
       }
       await new Promise(resolve => setTimeout(resolve, 500 * attempt));
     }
@@ -788,6 +835,8 @@ export const fetchGithubMetrics = async (username) => {
     let prsAndIssues = null;
     let prsError = null;
 
+    let errorCode = null;
+
     if (token) {
       const [calResult, prsResult] = await Promise.allSettled([
         fetchGithubGraphQLCalendar(cleanUsername, token),
@@ -798,16 +847,20 @@ export const fetchGithubMetrics = async (username) => {
         calendar = calResult.value;
       } else {
         calendarError = calResult.reason?.message || 'Calendar fetch failed';
+        errorCode = calResult.reason?.code || 'PARTIAL_GRAPHQL';
       }
 
       if (prsResult.status === 'fulfilled') {
         prsAndIssues = prsResult.value;
       } else {
         prsError = prsResult.reason?.message || 'PRs and issues fetch failed';
+        errorCode = errorCode || prsResult.reason?.code || 'PARTIAL_GRAPHQL';
       }
     } else {
-      calendarError = 'GITHUB_TOKEN is not configured on the server';
-      prsError = 'GITHUB_TOKEN is not configured on the server';
+      console.warn('[GitHubProvider] GraphQL enrichment skipped: GITHUB_TOKEN is unset; returning public REST profile metrics only.');
+      errorCode = 'TOKEN_MISSING';
+      calendarError = 'Public GitHub metrics synced; contribution calendar and PR analytics are unavailable.';
+      prsError = 'Public GitHub metrics synced; contribution calendar and PR analytics are unavailable.';
     }
 
     return {
@@ -822,10 +875,13 @@ export const fetchGithubMetrics = async (username) => {
       // GraphQL Calendar sub-signals
       calendar,
       calendarError,
+      calendarAvailable: Boolean(calendar),
       activeDaysLast365: calendar ? calendar.activeDays : null,
       // Verified PR and issue anti-gaming metrics
       prsAndIssues,
       prsError,
+      prSearchAvailable: Boolean(prsAndIssues && !prsError),
+      errorCode,
       mergedPRsCount: prsAndIssues ? prsAndIssues.totalPRsCount : null,
       qualifiedMergedPRsCount: prsAndIssues ? prsAndIssues.qualifiedMergedPRs : null,
       issuesCount: prsAndIssues ? prsAndIssues.totalIssuesCount : null,
@@ -834,12 +890,21 @@ export const fetchGithubMetrics = async (username) => {
     };
   } catch (err) {
     if (err.message === 'profile not found') {
-      throw new Error(`GitHub profile not found for: ${cleanUsername}`);
+      throw Object.assign(new Error(`GitHub profile not found for: ${cleanUsername}`), {
+        statusCode: 404,
+        code: 'INVALID_HANDLE',
+      });
     }
     if (err.message === 'rate limit exceeded') {
-      throw new Error('GitHub API rate limit exceeded');
+      throw Object.assign(new Error('GitHub API rate limit exceeded'), {
+        statusCode: 429,
+        code: 'RATE_LIMITED',
+      });
     }
-    throw new Error(`GitHub sync failed: ${sanitizeErrorMessage(err.message, token)}`);
+    throw Object.assign(new Error(`GitHub sync failed: ${sanitizeErrorMessage(err.message, token)}`), {
+      statusCode: err.statusCode || 502,
+      code: err.code || 'PROVIDER_OUTAGE',
+    });
   }
 };
 

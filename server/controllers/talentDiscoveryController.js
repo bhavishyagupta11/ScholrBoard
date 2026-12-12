@@ -2,7 +2,7 @@ import mongoose from 'mongoose';
 import User from '../models/User.js';
 import Profile from '../models/Profile.js';
 import AuditLog from '../models/AuditLog.js';
-import { TEST_EMAIL_REGEX } from '../utils/testFilters.js';
+import { TEST_EMAIL_REGEX, isTestFilterEnabled } from '../utils/testFilters.js';
 import { TRACK_DEPARTMENT_MAPPING } from '../config/trackMapping.js';
 
 /**
@@ -325,7 +325,7 @@ export const getTalentDiscovery = async (req, res) => {
       { 'user.role': 'student' },
       { 'user.isActive': true }
     ];
-    if (process.env.NODE_ENV !== 'test') {
+    if (isTestFilterEnabled()) {
       userMatchClauses.push({ 'user.email': { $not: TEST_EMAIL_REGEX } });
     }
 

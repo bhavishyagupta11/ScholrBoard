@@ -177,6 +177,7 @@ export function CertificatesPage() {
   const [uploading, setUploading] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
   const [error, setError] = useState(null);
+  const [deletionStatus, setDeletionStatus] = useState('');
   const [lastExtracted, setLastExtracted] = useState(null);
   const [retryingId, setRetryingId] = useState(null);
 
@@ -246,7 +247,9 @@ export function CertificatesPage() {
     // Delete from profile certifications array via profileApi
     try {
       const { api } = await import('../api/index.js');
-      await api.delete(`/profile/certifications/${certId}`);
+      const result = await api.delete(`/profile/certifications/${certId}`);
+      setDeletionStatus(result.detail);
+      if (lastExtracted?._id === certId) setLastExtracted(null);
       await refreshProfile();
     } catch (err) {
       setError('Could not delete certificate: ' + err.message);
@@ -257,6 +260,7 @@ export function CertificatesPage() {
     <div className="space-y-6 max-w-5xl mx-auto">
       <div>
         <h1 className="headline">Certificates</h1>
+        {deletionStatus && <p role="status">{deletionStatus}</p>}
         <p className="mt-1 subtle">Upload certificates — AI automatically extracts issuer, skills, and dates.</p>
       </div>
 

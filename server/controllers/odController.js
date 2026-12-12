@@ -1,3 +1,5 @@
+import { lockDocumentReference } from '../services/documentAssets.js';
+import { sendControllerError } from '../utils/controllerError.js';
 import OdRequest from '../models/OdRequest.js';
 import User from '../models/User.js';
 import AuditLog from '../models/AuditLog.js';
@@ -29,12 +31,16 @@ export const createOdRequest = async (req, res) => {
       });
     }
 
-    const odRequest = await OdRequest.create({
+    const odRequest = await withTransaction(async session => {
+      await lockDocumentReference(proofUrl, session, req.user._id);
+      const [created] = await OdRequest.create([{
       studentId: req.user._id,
       eventName: eventName.trim(),
       eventDate: new Date(eventDate),
       proofUrl: proofUrl || null,
       status: 'Pending',
+      }], { session });
+      return created;
     });
 
     return res.status(201).json({
@@ -43,8 +49,7 @@ export const createOdRequest = async (req, res) => {
       odRequest,
     });
   } catch (error) {
-    console.error('createOdRequest error:', error);
-    return res.status(500).json({ success: false, message: 'Failed to submit OD request' });
+    return sendControllerError(res, error, 'Failed to submit OD request', 'createOdRequest error:');
   }
 };
 
@@ -90,7 +95,10 @@ export const updateOdRequest = async (req, res) => {
     od.reviewedBy = null;
     od.reviewedAt = null;
 
-    await od.save();
+    await withTransaction(async session => {
+      await lockDocumentReference(od.proofUrl, session, req.user._id);
+      await od.save({ session });
+    });
 
     return res.json({
       success: true,
@@ -98,8 +106,7 @@ export const updateOdRequest = async (req, res) => {
       odRequest: od,
     });
   } catch (error) {
-    console.error('updateOdRequest error:', error);
-    return res.status(500).json({ success: false, message: 'Failed to update OD request' });
+    return sendControllerError(res, error, 'Failed to update OD request', 'updateOdRequest error:');
   }
 };
 

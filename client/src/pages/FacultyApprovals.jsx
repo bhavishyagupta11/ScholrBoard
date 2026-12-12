@@ -17,7 +17,7 @@ export function FacultyApprovals() {
   const [pendingList, setPendingList] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
-  const [stats, setStats] = useState({ Pending: 0, Approved: 0, Rejected: 0 });
+  const [stats, setStats] = useState({ Pending: 0, Approved: 0, Rejected: 0, 'Needs Revision': 0 });
 
   const [searchTerm, setSearchTerm] = useState('');
   const [filterDept, setFilterDept] = useState('All');
@@ -47,7 +47,8 @@ export function FacultyApprovals() {
           setStats({
             Pending: res.pending ?? 0,
             Approved: res.approved ?? 0,
-            Rejected: res.rejected ?? 0
+            Rejected: res.rejected ?? 0,
+            'Needs Revision': res.needsRevision ?? res.activitySummary?.['Needs Revision'] ?? 0,
           });
         }
       }
@@ -118,7 +119,7 @@ export function FacultyApprovals() {
       )}
 
       {/* Summary Stats */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4">
         <div className="card p-4">
           <div className="flex justify-between items-center">
             <div className="text-2xl font-bold text-yellow-400">{stats.Pending}</div>
@@ -132,6 +133,13 @@ export function FacultyApprovals() {
             <CheckCircle size={20} className="text-green-400 opacity-50" />
           </div>
           <div className="text-sm mt-1" style={{color:'var(--text-secondary)'}}>Approved (Total)</div>
+        </div>
+        <div className="card p-4">
+          <div className="flex justify-between items-center">
+            <div className="text-2xl font-bold text-orange-400">{stats['Needs Revision'] ?? 0}</div>
+            <Clock size={20} className="text-orange-400 opacity-50" />
+          </div>
+          <div className="text-sm mt-1" style={{color:'var(--text-secondary)'}}>Needs Revision</div>
         </div>
         <div className="card p-4">
           <div className="flex justify-between items-center">

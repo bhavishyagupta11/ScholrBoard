@@ -20,6 +20,7 @@ const applicationSchema = new mongoose.Schema(
       default: 'Applied',
       index: true,
     },
+    resumeAssetId: { type: String, index: true },
     resumeUrl: {
       type: String,
       required: [true, 'Resume URL is required'],
@@ -29,10 +30,8 @@ const applicationSchema = new mongoose.Schema(
       default: Date.now,
     },
     eligibilitySnapshot: {
-      cgpa: {
-        type: Number,
-        required: true,
-      },
+      policyVersion: Number, gpaScale: Number, graduationYear: Number, attendance: Number,
+      cgpa: { type: Number, default: null },
       semester: {
         type: Number,
         required: true,

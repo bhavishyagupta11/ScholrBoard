@@ -1,4 +1,5 @@
 import express from 'express';
+import { deleteDocument } from './documents.js';
 import auth from '../middleware/auth.js';
 import {
   getMyProfile,
@@ -6,8 +7,8 @@ import {
   updateMyProfile,
   updateMyBasicInfo,
   updateCodingStats,
-  deleteCertification,
   updateGpaScale,
+  verifyAcademics,
 } from '../controllers/profileController.js';
 import requireRole from '../middleware/roleAuth.js';
 import validateObjectId from '../middleware/validateObjectId.js';
@@ -35,7 +36,7 @@ router.put('/me/coding', updateCodingStats);
 
 // @route   DELETE /api/profile/certifications/:certId
 // @desc    Remove a certification from user's profile
-router.delete('/certifications/:certId', validateObjectId('certId'), deleteCertification);
+router.delete('/certifications/:certId', validateObjectId('certId'), deleteDocument('certificate'));
 
 // @route   GET /api/profile/:userId
 // @desc    Get any user's profile (faculty 360 view / admin)
@@ -45,6 +46,7 @@ router.get('/:userId', requireRole('faculty', 'admin'), validateObjectId('userId
 // @route   PUT /api/profile/:userId/gpa-scale
 // @desc    Admin-controlled student-level GPA scale configuration with audit logging (V13 Part 21)
 // @access  Admin only
+router.put('/:userId/academic-verification', requireRole('faculty', 'admin'), validateObjectId('userId'), verifyAcademics);
 router.put('/:userId/gpa-scale', requireRole('admin'), validateObjectId('userId'), updateGpaScale);
 
 export default router;

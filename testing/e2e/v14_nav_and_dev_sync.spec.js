@@ -1,0 +1,417 @@
+import { test, expect } from '@playwright/test';
+import { loginViaUI, loadTestUsers } from '../helpers/auth.js';
+import { createHiddenInputParser, consumeHiddenInputChunk, extractResetToken, verifyDashboardRecommendationsUi, navigateWithRetry } from '../scripts/verify-staging-acceptance.mjs';
+
+const API_BASE = process.env.E2E_API_URL || 'http://localhost:5000/api';
+
+test.describe('V14 Navigation Responsiveness, Fault Isolation & Developer Sync Regressions', () => {
+  test('AI Coach -> Certificates updates URL, sidebar, and main view immediately even with pending AI chat and 5s chunk delay', async ({ page }) => {
+    await loginViaUI(page, 'student');
+
+    // Hold AI chat response 5000ms
+    await page.route('**/api/ai/chat', async (route) => {
+      await new Promise((r) => setTimeout(r, 5000));
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ success: true, response: 'Late AI response', conversationId: 'conv1' }),
+      });
+    });
+
+    await page.goto('/student/ai-chat');
+    await expect(page.locator('h1', { hasText: 'AI Coach' })).toBeVisible();
+    await page.getByPlaceholder('Ask your AI coach anything...').fill('What skills should I prioritize?');
+    await page.locator('form button[type="submit"]').click();
+    await expect(page.getByText('Analyzing profile and generating response...')).toBeVisible();
+
+    // Click Certificates while AI Coach call is in flight -> AI Coach must unmount immediately
+    const t0 = Date.now();
+    await page.locator('aside a[href="/student/certificates"]').click();
+    await expect(page).toHaveURL(/\/student\/certificates/);
+    await expect(page.locator('aside a[href="/student/certificates"]')).toHaveClass(/nav-item-active/);
+    await expect(page.locator('h1', { hasText: 'Certificates' })).toBeVisible({ timeout: 5000 });
+    expect(Date.now() - t0).toBeLessThan(1500);
+    await expect(page.getByPlaceholder('Ask your AI coach anything...')).toHaveCount(0);
+  });
+
+  test('Delayed route chunk shows in-shell skeleton immediately and rapid subsequent navigation wins without late overwrite', async ({ page }) => {
+    await loginViaUI(page, 'student');
+
+    // Navigate from dashboard so student shell is loaded cleanly; intercept Certificates module with 3.5s delay
+    await page.goto('/student/ai-chat');
+    await expect(page.locator('h1', { hasText: 'AI Coach' })).toBeVisible();
+
+    await page.route('**/CertificatesPage*', async (route) => {
+      await new Promise((r) => setTimeout(r, 3500));
+      await route.continue();
+    });
+
+    await page.route('**/api/opportunities/matching', async (route) => {
+      await new Promise((r) => setTimeout(r, 2500));
+      await route.continue();
+    });
+
+    // Click Certificates -> URL & sidebar must flip & AI Coach must disappear immediately (never left frozen on screen)
+    await page.locator('aside a[href="/student/certificates"]').click();
+    await expect(page).toHaveURL(/\/student\/certificates/);
+    await expect(page.locator('aside a[href="/student/certificates"]')).toHaveClass(/nav-item-active/);
+    await expect(page.getByPlaceholder('Ask your AI coach anything...')).toHaveCount(0);
+
+    // Click Placements shortly after -> Placements must win and never get overwritten when delayed Certificates finishes
+    await page.locator('aside a[href="/student/placements"]').click();
+    await expect(page).toHaveURL(/\/student\/placements/);
+    await expect(page.locator('h1', { hasText: 'Placements' })).toBeVisible({ timeout: 8000 });
+    await page.waitForTimeout(3800);
+    await expect(page).toHaveURL(/\/student\/placements/);
+    await expect(page.locator('h1', { hasText: 'Placements' })).toBeVisible();
+  });
+
+  test('Chunk load failure stays isolated inside the route outlet and recovers cleanly when navigating away', async ({ page }) => {
+    await loginViaUI(page, 'student');
+    await page.goto('/student/ai-chat');
+    await expect(page.locator('h1', { hasText: 'AI Coach' })).toBeVisible();
+
+    await page.route('**/DeveloperDashboard*', (route) => route.abort('failed'));
+    await page.locator('aside a[href="/student/developer"]').click();
+
+    await expect(page.getByTestId('route-error-fallback')).toBeVisible({ timeout: 8000 });
+    await expect(page.locator('aside')).toBeVisible();
+
+    await page.unroute('**/DeveloperDashboard*');
+    await page.locator('aside a[href="/student/certificates"]').click();
+    await expect(page).toHaveURL(/\/student\/certificates/);
+    await expect(page.locator('h1', { hasText: 'Certificates' })).toBeVisible({ timeout: 5000 });
+  });
+
+  test('Public Landing, modal portal switching, Escape close, mobile drawer, and multi-role sidebars transition cleanly', async ({ page }) => {
+    // Public landing & modal role switcher
+    await page.goto('/');
+    await page.locator('a[href="/login/student"]').first().click();
+    await expect(page.locator('.auth-overlay-dialog')).toBeVisible();
+    await page.locator('.auth-overlay-dialog a[href="/login/faculty"]').click();
+    await expect(page).toHaveURL(/\/login\/faculty/);
+    await expect(page.locator('.auth-overlay-title')).toContainText(/Faculty/i);
+    await page.locator('.auth-overlay-dialog a[href="/login/admin"]').click();
+    await expect(page).toHaveURL(/\/login\/admin/);
+    await page.keyboard.press('Escape');
+    await expect(page).toHaveURL('/');
+
+    // Mobile Student drawer navigation
+    await page.setViewportSize({ width: 390, height: 844 });
+    await loginViaUI(page, 'student');
+    await page.goto('/student/ai-chat');
+    await page.locator('header button').first().click();
+    const mobCerts = page.locator('aside a[href="/student/certificates"]');
+    await expect(mobCerts).toBeVisible();
+    await mobCerts.click();
+    await expect(page).toHaveURL(/\/student\/certificates/);
+    await expect(page.locator('h1', { hasText: 'Certificates' })).toBeVisible();
+
+    // Faculty & Admin desktop transitions (clean session per role so active student session doesn't redirect /login/*)
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.getByRole('button', { name: 'Logout' }).click().catch(async () => {
+      await page.evaluate(() => localStorage.clear());
+    });
+    await loginViaUI(page, 'faculty');
+    await page.locator('aside a[href="/faculty/od-approvals"]').click();
+    await expect(page.locator('h1', { hasText: 'On-Duty' })).toBeVisible();
+
+    await page.getByRole('button', { name: 'Logout' }).click().catch(async () => {
+      await page.evaluate(() => localStorage.clear());
+    });
+    await loginViaUI(page, 'admin');
+    await page.locator('aside a[href="/admin/advisors"]').click();
+    await expect(page.locator('h1', { hasText: 'Advisor Mappings' })).toBeVisible();
+  });
+
+  test('Developer Dashboard and Coding Page display partial GitHub weights consistently without exposing GITHUB_TOKEN', async ({ page }) => {
+    const { users } = loadTestUsers();
+    const studentToken = users.student.token;
+
+    await page.route(`${API_BASE}/profile/me`, async (route) => {
+      const response = await route.fetch();
+      const json = await response.json();
+      json.profile = {
+        ...(json.profile || {}),
+        lastSyncStatus: 'success',
+        lastSyncError: 'GITHUB_TOKEN is not configured on the server',
+        githubScore: 44,
+        dsaScore: 89,
+        cpScore: 1,
+        developerScore: 81,
+        scoreBreakdown: {
+          dsaScore: 89,
+          dsaWeight: 0.3,
+          cpScore: 1,
+          cpWeight: 0.15,
+          repoQualityScore: 18,
+          repoQualityWeight: 0.2,
+          breadthScore: 96,
+          breadthWeight: 0.1,
+          engActivityScore: null,
+          engActivityWeight: 0,
+          githubWeight: 0.3,
+          totalEffectiveWeight: 0.75,
+        },
+        developerScoreMeta: { score: 81, coverage: 75, confidence: 'High', freshness: 'Fresh' },
+        codingStats: {
+          ...(json.profile?.codingStats || {}),
+          profiles: { github: 'octocat', leetcode: 'leetcode_qa', codeforces: '' },
+          githubRepos: 12,
+          githubContributions: 0,
+          lastSyncedAt: null,
+          githubLastSyncedAt: new Date().toISOString(),
+          rawMetrics: {
+            github: { publicRepos: 12, stars: 8, forks: 2, activeDaysLast365: null, prsError: 'unavailable', calendarAvailable: false, prSearchAvailable: false },
+          },
+        },
+        githubContributionCalendar: { weeks: [], syncStatus: 'UNAVAILABLE' },
+        platformSyncStates: {
+          github: { connectionStatus: 'LINKED', syncStatus: 'PARTIAL', lastSyncAttempt: new Date().toISOString(), lastSuccessfulSync: null, error: 'GITHUB_TOKEN is not configured on the server' },
+          leetcode: { connectionStatus: 'LINKED', syncStatus: 'SYNCED', lastSuccessfulSync: new Date().toISOString() },
+        },
+      };
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(json) });
+    });
+
+    expect(studentToken).toBeTruthy();
+    await loginViaUI(page, 'student');
+    await page.goto('/student/developer');
+    await expect(page.locator('h1', { hasText: 'Developer Dashboard' })).toBeVisible();
+
+    const bodyText = await page.locator('body').innerText();
+    expect(bodyText).not.toMatch(/GITHUB_TOKEN/i);
+    await expect(page.getByText('Partial Synchronization Notice')).toBeVisible();
+    await expect(page.getByText(/GitHub:\s*40%/)).toBeVisible();
+    await expect(page.getByText(/Public sync attempt:/)).toBeVisible();
+
+    await page.getByRole('button', { name: /Why is my score 81/i }).click();
+    await expect(page.getByText(/Unavailable \(contribution calendar could not be verified\)/)).toBeVisible();
+    await expect(page.getByText(/Unavailable \(PR analytics could not be verified\)/)).toBeVisible();
+
+    await page.goto('/student/coding');
+    await expect(page.locator('h1', { hasText: 'Coding Profiles' })).toBeVisible();
+    await expect(page.getByText('Partial').first()).toBeVisible();
+  });
+
+  test('ResetPasswordPage rejects malformed tokens with HTTP 400 and clean bracketed-paste parsing recovers gracefully', async ({ page }) => {
+    await page.goto('/reset-password?token=malformed_bad_token_123');
+    await page.locator('#new-password').fill('ResetCheck#2026!');
+    await page.locator('#confirm-new-password').fill('ResetCheck#2026!');
+    const resetRespPromise = page.waitForResponse((r) => r.url().endsWith('/api/auth/reset-password') && r.request().method() === 'POST');
+    await page.getByRole('button', { name: 'Reset Password' }).click();
+    const resetResp = await resetRespPromise;
+    expect(resetResp.status()).toBe(400);
+    await expect(page.getByText('This password reset link is invalid or has expired.')).toBeVisible();
+
+    const syntheticHex = 'c0ffee12'.repeat(8);
+    const parser = createHiddenInputParser();
+    consumeHiddenInputChunk(parser, `\u001b[200~https://scholr-board-staging.vercel.app/reset-password?token=${syntheticHex}\u001b[201~\r`);
+    const cleaned = extractResetToken(parser.value);
+    expect(cleaned).toBe(syntheticHex);
+  });
+
+  test('Student Dashboard AI Smart Suggestions normalizes legacy non-array payloads and renders array responses cleanly', async ({ page }) => {
+    const pageErrors = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    // Verify array payload renders normalized AI Smart Suggestions cleanly (matching 0a325fc backend shape)
+    await page.route(`${API_BASE}/ai/recommendations`, async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: true,
+          degraded: false,
+          recommendations: [
+            { text: 'Sync at least one coding profile so your technical growth can be tracked.', priority: 'medium', category: 'coding' },
+          ],
+        }),
+      });
+    });
+
+    await loginViaUI(page, 'student');
+    const recsCard = page.locator('.card').filter({ hasText: 'AI Smart Suggestions' }).first();
+    await expect(recsCard).toBeVisible();
+    await expect(recsCard.getByText('Sync at least one coding profile so your technical growth can be tracked.')).toBeVisible();
+    await expect(recsCard.getByText('MEDIUM PRIORITY')).toBeVisible();
+
+    // Verify client normalizeRecommendations prevents UI crash even if a nested object response arrives
+    await page.unroute(`${API_BASE}/ai/recommendations`);
+    await page.route(`${API_BASE}/ai/recommendations`, async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: true,
+          recommendations: {
+            recommendations: [
+              { text: 'Ship an end-to-end portfolio deployment.', priority: 'high', category: 'career' },
+            ],
+          },
+        }),
+      });
+    });
+    await page.goto('/student/certificates');
+    await page.goto('/student');
+    await expect(recsCard.getByText('Ship an end-to-end portfolio deployment.')).toBeVisible();
+    await expect(recsCard.getByText('HIGH PRIORITY')).toBeVisible();
+    expect(pageErrors).toEqual([]);
+  });
+
+  test('Dashboard issues single recommendations wave after profile hydration, handles slow and failed responses, and works with verifyDashboardRecommendationsUi in real Chromium', async ({ page }) => {
+    const pageErrors = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    let recsFinishedCount = 0;
+    let recsActiveCount = 0;
+    let mode = 'slow-ok';
+    page.on('requestfinished', (req) => {
+      if (req.url().endsWith('/api/ai/recommendations') && req.method() === 'GET') {
+        recsFinishedCount += 1;
+      }
+    });
+    await page.route(`${API_BASE}/ai/recommendations`, async (route) => {
+      recsActiveCount += 1;
+      if (mode === 'slow-ok') {
+        await new Promise((r) => setTimeout(r, 1200));
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            success: true,
+            degraded: false,
+            recommendations: [
+              { text: 'Complete one verified hackathon reflection.', priority: 'high', category: 'activities' },
+            ],
+          }),
+        }).catch(() => {});
+        return;
+      }
+      if (mode === 'api-500') {
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({ success: false, message: 'Recommendations service unavailable' }),
+        }).catch(() => {});
+        return;
+      }
+      await route.continue();
+    });
+
+    await loginViaUI(page, 'student');
+    const initialCard = page.locator('.card').filter({ hasText: 'AI Smart Suggestions' }).first();
+    await expect(initialCard.getByText('HIGH PRIORITY')).toBeVisible({ timeout: 15_000 });
+    expect(recsFinishedCount).toBe(1);
+
+    await page.goto('/student/ai-chat');
+    await expect(page.locator('h1', { hasText: 'AI Coach' })).toBeVisible();
+
+    recsFinishedCount = 0;
+    recsActiveCount = 0;
+    const summary = await verifyDashboardRecommendationsUi(
+      page,
+      () => page.locator('aside a[href="/student/dashboard"], nav a[href="/student/dashboard"]').first().click(),
+      { timeoutMs: 15_000, uiTimeoutMs: 10_000, phaseLabel: 'e2e_slow_recs' }
+    );
+    expect(summary.source).toBe('api');
+    expect(summary.count).toBe(1);
+    expect(recsFinishedCount).toBe(1);
+    expect(recsActiveCount).toBeLessThanOrEqual(2);
+    await expect(page.locator('.card').filter({ hasText: 'AI Smart Suggestions' }).first().getByText('Complete one verified hackathon reflection.')).toBeVisible();
+
+    // Cached-mode verifier check against already-settled DOM when no new API call happens
+    const cachedSummary = await verifyDashboardRecommendationsUi(
+      page,
+      async () => {},
+      { allowCached: true, timeoutMs: 2000, phaseLabel: 'e2e_cached_already_rendered' }
+    );
+    expect(cachedSummary.source).toBe('cache');
+    expect(pageErrors).toEqual([]);
+  });
+
+  test('Dashboard HTTP 500 renders recoverable Retry UI and verifyDashboardRecommendationsUi rejects API failure and tab closure cleanly', async ({ page }) => {
+    const pageErrors = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.route(`${API_BASE}/ai/recommendations`, async (route) => {
+      await route.fulfill({
+        status: 500,
+        contentType: 'application/json',
+        body: JSON.stringify({ success: false, message: 'Recommendations service unavailable' }),
+      }).catch(() => {});
+    });
+
+    await loginViaUI(page, 'student');
+    const recsCard = page.locator('.card').filter({ hasText: 'AI Smart Suggestions' }).first();
+    await expect(recsCard.getByText(/Recommendations service unavailable/i)).toBeVisible();
+    await expect(recsCard.getByRole('button', { name: 'Retry' }).first()).toBeVisible();
+
+    await page.locator('aside a[href="/student/certificates"]').click();
+    await expect(page.locator('h1', { hasText: 'Certificates' })).toBeVisible();
+    await expect(
+      verifyDashboardRecommendationsUi(
+        page,
+        () => page.locator('aside a[href="/student/dashboard"]').click(),
+        { timeoutMs: 10_000, phaseLabel: 'e2e_api_500' }
+      )
+    ).rejects.toThrow(/HTTP 500/);
+
+    await page.locator('aside a[href="/student/placements"]').click();
+    await expect(page.locator('h1', { hasText: 'Career & Placements Portal' })).toBeVisible();
+
+    // Mid-wait browser/page closure in a separate tab fails explicitly without unhandledRejection
+    const extraPage = await page.context().newPage();
+    setTimeout(() => { extraPage.close().catch(() => {}); }, 80);
+    await expect(
+      verifyDashboardRecommendationsUi(
+        extraPage,
+        async () => {},
+        { timeoutMs: 5000, phaseLabel: 'e2e_tab_closed' }
+      )
+    ).rejects.toThrow(/Target page was closed/);
+
+    expect(pageErrors).toEqual([]);
+  });
+
+  test('navigateWithRetry recovers from simulated ERR_NETWORK_IO_SUSPENDED on login route and preserves JWT auth across full page reload', async ({ page }) => {
+    const pageErrors = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    let attempts = 0;
+    const retryEvents = [];
+    const wrappedPage = {
+      isClosed: () => page.isClosed(),
+      goto: async (url, opts) => {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new Error(`page.goto: net::ERR_NETWORK_IO_SUSPENDED at ${url}`);
+        }
+        return page.goto(url, opts);
+      },
+    };
+
+    const navResp = await navigateWithRetry(wrappedPage, '/login/faculty', {
+      maxAttempts: 3,
+      baseDelayMs: 50,
+      phaseLabel: 'e2e_faculty_suspended_recovery',
+      onRetry: (evt) => retryEvents.push(evt),
+    });
+    expect(navResp.status()).toBe(200);
+    expect(attempts).toBe(2);
+    expect(retryEvents).toHaveLength(1);
+    expect(retryEvents[0].code).toBe('ERR_NETWORK_IO_SUSPENDED');
+    await expect(page.locator('#faculty-login-email')).toBeVisible();
+
+    await loginViaUI(page, 'student');
+    const storedToken = await page.evaluate(() => localStorage.getItem('scholrmind_token'));
+    expect(Boolean(storedToken)).toBe(true);
+
+    await navigateWithRetry(page, '/student/developer', { phaseLabel: 'e2e_student_developer_reload' });
+    await expect(page.locator('h1', { hasText: 'Developer Dashboard' })).toBeVisible();
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await expect(page).toHaveURL(/\/student\/developer/);
+    await expect(page.locator('h1', { hasText: 'Developer Dashboard' })).toBeVisible();
+    expect(pageErrors).toEqual([]);
+  });
+});

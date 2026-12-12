@@ -1,0 +1,32 @@
+name: Staging student QA
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  student-certificates:
+    runs-on: ubuntu-latest
+    environment: scholrboard-staging-qa
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Verify staging sign-in, PDF and PNG
+        env:
+          SCHOLR_QA_STAGING_API_URL: ${{ vars.SCHOLR_QA_STAGING_API_URL }}
+          SCHOLR_QA_STAGING_FRONTEND_URL: ${{ vars.SCHOLR_QA_STAGING_FRONTEND_URL }}
+          SCHOLR_QA_STUDENT_EMAIL: ${{ secrets.SCHOLR_QA_STUDENT_EMAIL }}
+          SCHOLR_QA_STUDENT_PASSWORD: ${{ secrets.SCHOLR_QA_STUDENT_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node testing/scripts/check-qa-certificates.js | tee "$RUNNER_TEMP/staging-qa.txt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sanitized-staging-qa-results
+          path: ${{ runner.temp }}/staging-qa.txt
+          if-no-files-found: ignore
+          retention-days: 7

@@ -5,14 +5,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loginViaUI } from '../helpers/auth.js';
 import { resetDB } from '../helpers/db.js';
+import { ensureArtifactDirs } from '../helpers/artifactPaths.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const CONV_ID = 'f7d2714d-19e0-480f-94ba-037f43495a5c';
-const BASE_DIR = `C:\\Users\\Sbhav\\.gemini\\antigravity\\brain\\${CONV_ID}`;
-const MANUAL_DIR = path.join(BASE_DIR, 'manual_acceptance');
-
-// Ensure directory exists
-fs.mkdirSync(MANUAL_DIR, { recursive: true });
+const { baseDir: BASE_DIR, screenshotsDir: MANUAL_DIR } = ensureArtifactDirs('capture_landing_and_contact');
 
 test.describe('Landing Page, Contact Page & Performance/Accessibility Audits', () => {
   

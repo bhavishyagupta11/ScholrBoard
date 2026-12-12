@@ -39,22 +39,40 @@ export const apiRequest = async (endpoint, options = {}) => {
     delete headers['Content-Type'];
   }
 
-  const timeoutMs = options.timeout || (endpoint.startsWith('/ai') ? 45000 : 25000);
+  const timeoutMs = options.timeout || (endpoint.startsWith('/ai') ? 60000 : 25000);
   const controller = new AbortController();
   const timeoutId = setTimeout(() => {
     controller.abort(new Error(`Request timed out after ${Math.round(timeoutMs / 1000)} seconds`));
   }, timeoutMs);
+
+  let forwardAbort = null;
+  let signal = controller.signal;
+  if (options.signal) {
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.any === 'function') {
+      signal = AbortSignal.any([options.signal, controller.signal]);
+    } else {
+      forwardAbort = () => controller.abort(options.signal.reason);
+      if (options.signal.aborted) {
+        controller.abort(options.signal.reason);
+      } else {
+        options.signal.addEventListener('abort', forwardAbort, { once: true });
+      }
+    }
+  }
 
   let response;
   try {
     response = await fetch(`${BASE_URL}${endpoint}`, {
       ...options,
       headers,
-      signal: options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal,
+      signal,
     });
   } catch (netErr) {
     clearTimeout(timeoutId);
-    if (controller.signal.aborted && !options.signal?.aborted) {
+    if (options.signal?.aborted) {
+      throw netErr;
+    }
+    if (controller.signal.aborted) {
       throw Object.assign(new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s. Please try again.`), {
         status: 504,
         code: 'REQUEST_TIMEOUT',
@@ -63,6 +81,9 @@ export const apiRequest = async (endpoint, options = {}) => {
     throw netErr;
   } finally {
     clearTimeout(timeoutId);
+    if (forwardAbort && options.signal) {
+      options.signal.removeEventListener('abort', forwardAbort);
+    }
   }
 
   // Parse JSON body (even for error responses)

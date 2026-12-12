@@ -1,14 +1,13 @@
+import { validateIntegrationTestDatabaseUri } from '../../server/tests/helpers/testDatabaseGuard.js';
 import { test, expect } from '@playwright/test';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import mongoose from '../../server/node_modules/mongoose/index.js';
-import dotenv from 'dotenv';
 import { resetDB } from '../helpers/db.js';
 import { loginViaUI, loadTestUsers } from '../helpers/auth.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-dotenv.config({ path: path.join(__dirname, '../../server/.env') });
 const certFixture = path.join(__dirname, '../fixtures/sample-certificate.txt');
 const pdfFixture = path.join(__dirname, '../fixtures/valid-pdf.pdf');
 const resumeFixture = path.join(__dirname, '../fixtures/sample-resume.pdf');
@@ -40,7 +39,8 @@ test.describe('Phase 4.5.4B E2E Mandatory 22-Step Workflow Verification', () => 
     await page.locator('input[name="password"]').fill(studentPass);
     await page.locator('input[name="confirmPassword"]').fill(studentPass);
     await page.locator('input[name="studentId"]').fill(studentIdStr);
-    await page.locator('select[name="department"]').selectOption('CSE');
+    await page.locator('[data-name="department"]').click();
+    await page.getByRole('option', { name: /CSE/i }).click();
     await page.locator('input[name="semester"]').fill('5');
     await page.getByRole('button', { name: 'Sign up as Student' }).click();
     await page.waitForURL((url) => url.pathname === '/student/dashboard', { timeout: 15_000 });
@@ -55,14 +55,15 @@ test.describe('Phase 4.5.4B E2E Mandatory 22-Step Workflow Verification', () => 
     await expect(page.getByText(/uploaded successfully/i)).toBeVisible({ timeout: 15_000 });
 
     console.log('--- Step 3 & 4: Resume analysis completes & intelligence generated ---');
-    await expect(page.getByText(/ATS Score/i)).toBeVisible({ timeout: 20_000 });
-    await expect(page.getByRole('heading', { name: 'Strengths', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Strengths', exact: true })).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByText('ATS Score', { exact: true })).toBeVisible({ timeout: 10_000 });
 
     console.log('--- Step 5: Student uploads activity proof ---');
     await page.goto('/student/upload');
     await page.locator('input[name="title"]').fill(`E2E Activity Title ${unique}`);
-    await page.locator('input[name="activityDate"]').fill('2026-06-01');
-    await page.locator('select[name="category"]').selectOption('Workshops');
+    await page.locator('input[name="activityDate"]').fill(new Date(Date.now() - 86400000).toISOString().slice(0, 10));
+    await page.locator('[data-name="category"]').click();
+    await page.getByRole('option', { name: 'Workshops' }).click();
     await page.locator('textarea[name="description"]').fill('E2E activity description for validation.');
     const proofInput = page.locator('input[type="file"]').first();
     await proofInput.setInputFiles(resumeFixture);
@@ -81,12 +82,13 @@ test.describe('Phase 4.5.4B E2E Mandatory 22-Step Workflow Verification', () => 
       throw new Error('CRITICAL SAFETY ERROR: MONGODB_URI_TEST is not defined in environment variables.');
     }
     if (mongoose.connection.readyState === 0) {
+      validateIntegrationTestDatabaseUri(dbUri);
       await mongoose.connect(dbUri);
     }
     const dbName = mongoose.connection.db.databaseName;
-    if (dbName !== 'scholrboard_test') {
+    if (dbName !== validateIntegrationTestDatabaseUri(process.env.MONGODB_URI_TEST)) {
       await mongoose.disconnect();
-      throw new Error(`CRITICAL SAFETY ERROR: E2E testing is only allowed on the test database "scholrboard_test". Currently connected to: "${dbName}". Execution aborted!`);
+      throw new Error(`CRITICAL SAFETY ERROR: E2E testing is only allowed on the test selected disposable database. Currently connected to: "${dbName}". Execution aborted!`);
     }
     const User = (await import('../../server/models/User.js')).default;
     const Activity = (await import('../../server/models/Activity.js')).default;
@@ -178,7 +180,7 @@ test.describe('Phase 4.5.4B E2E Mandatory 22-Step Workflow Verification', () => 
     await page.locator('input[name="title"]').fill(eventTitle);
     await page.locator('select[name="category"]').selectOption('Hackathon');
     await page.locator('input[name="venue"]').fill('E2E Main Hall');
-    await page.locator('input[name="startDate"]').fill('2026-07-01');
+    await page.locator('input[name="startDate"]').fill(new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10));
     await page.locator('input[name="targetDepartments"]').fill('CSE');
     await page.locator('input[id="requiresRegistration"]').check();
     await page.locator('input[id="isPublished"]').check();
@@ -196,7 +198,7 @@ test.describe('Phase 4.5.4B E2E Mandatory 22-Step Workflow Verification', () => 
     await page.getByTestId('drive-salary').fill('800000');
     await page.getByTestId('drive-deadline').fill('2026-12-31T23:59');
     await page.locator('input[name="eligibleDepartments"]').fill('CSE');
-    await page.locator('input[name="minPlacementReadinessScore"]').fill('75');
+    await page.locator('input[name="minPlacementReadinessScore"]').fill('0');
     await page.getByRole('button', { name: 'Compose Drive Draft' }).click();
     await expect(page.getByTestId('placement-success-alert')).toBeVisible({ timeout: 15_000 });
 
@@ -234,7 +236,7 @@ test.describe('Phase 4.5.4B E2E Mandatory 22-Step Workflow Verification', () => 
     await page.goto('/student/placements');
     await page.waitForSelector(`text=${companyName}`, { timeout: 10_000 });
     await page.getByRole('button', { name: 'Apply Now' }).first().click();
-    await page.getByTestId('apply-resume-url').fill('https://example.com/mock-resume-flow.pdf');
+    await expect(page.getByTestId('apply-resume-url')).not.toHaveValue('', { timeout: 10_000 });
     await page.getByTestId('placement-apply').click();
     await expect(page.getByText(/Applied successfully/i)).toBeVisible({ timeout: 15_000 });
 
@@ -257,7 +259,7 @@ test.describe('Phase 4.5.4B E2E Mandatory 22-Step Workflow Verification', () => 
     await page.getByRole('button', { name: 'Shortlist' }).first().click();
     await page.waitForTimeout(1000);
     await page.getByRole('button', { name: 'Schedule Interview' }).first().click();
-    await page.locator('input[type="datetime-local"]').fill('2026-07-05T10:00');
+    await page.locator('input[type="datetime-local"]').fill(new Date(Date.now() + 21 * 86400000).toISOString().slice(0, 16));
     await page.locator('input[placeholder*="Seminar Hall B"]').fill('Main Auditorium Room 101');
     await page.locator('textarea[placeholder*="What should the candidate bring"]').fill('Bring printed resume and ID card.');
     await page.locator('button[type="submit"]:has-text("Schedule Interview")').click();

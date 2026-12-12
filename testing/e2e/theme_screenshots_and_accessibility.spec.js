@@ -4,10 +4,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { loginViaUI } from '../helpers/auth.js';
 import { resetDB } from '../helpers/db.js';
+import { ensureArtifactDirs } from '../helpers/artifactPaths.js';
 
-const SCREENSHOT_DIR = 'C:\\Users\\Sbhav\\.gemini\\antigravity\\brain\\f7d2714d-19e0-480f-94ba-037f43495a5c';
-const REPORT_JSON_PATH = path.join(SCREENSHOT_DIR, 'accessibility_report.json');
-const REPORT_MD_PATH = path.join(SCREENSHOT_DIR, 'accessibility_report.md');
+const { screenshotsDir: SCREENSHOT_DIR, logsDir } = ensureArtifactDirs('theme_screenshots_and_accessibility');
+const REPORT_JSON_PATH = path.join(logsDir, 'accessibility_report.json');
+const REPORT_MD_PATH = path.join(logsDir, 'accessibility_report.md');
 
 async function setTheme(page, targetTheme) {
   const currentTheme = await page.evaluate(() => document.documentElement.getAttribute('data-theme'));

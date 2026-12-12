@@ -1,4 +1,5 @@
 import React from 'react';
+import { getEffectiveGithubWeight } from '../../utils/syncMessage.js';
 
 /**
  * ScoreBreakdownBar — Segmented progress bar representing unified score weight distributions.
@@ -31,12 +32,12 @@ export function ScoreBreakdownBar({ scoreBreakdown, loading = false }) {
   }
 
   const {
-    githubWeight = 0,
     dsaWeight = 0,
     cpWeight = 0,
     achievementBonus = 0,
     readinessBonus = 0
   } = scoreBreakdown;
+  const githubWeight = getEffectiveGithubWeight(scoreBreakdown);
 
   // Convert weights (which sum to 1 or 100) to percentages
   const totalWeight = githubWeight + dsaWeight + cpWeight;

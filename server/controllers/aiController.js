@@ -15,6 +15,13 @@
  *   (skills, goals, activities, GPA) so AI responses are truly personal.
  */
 import { GoogleGenerativeAI } from '@google/generative-ai';
+import {
+  DEPRECATED_GEMINI_MODELS,
+  DEFAULT_GEMINI_PRIMARY_MODEL,
+  DEFAULT_GEMINI_FALLBACK_MODELS,
+} from '../config/geminiModels.js';
+import { findAsset, lockDocumentReference, isWithdrawn } from '../services/documentAssets.js';
+import { withTransaction } from '../utils/withTransaction.js';
 import mongoose from 'mongoose';
 import AiChatHistory from '../models/AiChatHistory.js';
 import Activity from '../models/Activity.js';
@@ -30,7 +37,11 @@ import {
 } from '../services/resumeScoringService.js';
 import { recalculateAndSavePlacementScore } from '../services/placementReadinessService.js';
 import { sha256, canonicalJSON } from '../services/scorePersistence.js';
-import { generateSignedCloudinaryUrl } from '../utils/cloudinaryHelper.js';
+import {
+  extractDocumentOwnerId,
+  generateSignedCloudinaryUrl,
+  isForeignEnvironmentDocumentUrl,
+} from '../utils/cloudinaryHelper.js';
 import { documentBufferCache } from '../utils/documentBufferCache.js';
 import { resolveValidatedDocumentBuffer, inspectCloudinaryFailure } from '../utils/documentDelivery.js';
 import { createRequire } from 'module';
@@ -132,35 +143,37 @@ const buildGeminiHistory = (messages) => {
     }))
     .filter((h) => h.parts[0].text.length > 0);
 
-  let start = mapped.findIndex((h) => h.role === 'user');
+  const start = mapped.findIndex((h) => h.role === 'user');
   if (start < 0) return [];
-  let slice = mapped.slice(start);
-  if (slice.length && slice[slice.length - 1].role === 'user') {
-    slice = slice.slice(0, -1);
+
+  // Collapse adjacent same-role entries so Gemini SDK strict turn alternation always holds
+  const normalized = [];
+  for (const entry of mapped.slice(start)) {
+    const prev = normalized[normalized.length - 1];
+    if (prev && prev.role === entry.role) {
+      prev.parts[0].text = `${prev.parts[0].text}\n\n${entry.parts[0].text}`.slice(0, 32000);
+    } else {
+      normalized.push({ role: entry.role, parts: [{ text: entry.parts[0].text }] });
+    }
   }
-  return slice;
+  if (normalized.length && normalized[normalized.length - 1].role === 'user') {
+    normalized.pop();
+  }
+  return normalized;
 };
 
-const DEPRECATED_MODELS = new Set([
-  'gemini-1.5-flash',
-  'gemini-1.5-pro',
-  'gemini-2.0-flash',
-  'gemini-3.5-flash', // Deprecated per Google docs: auto-routed to gemini-3.6-flash
-  'gemini-flash-lite-latest',
-]);
-
-export const getPrimaryModel = () => (process.env.GEMINI_PRIMARY_MODEL || 'gemini-3.8-flash').trim();
+export const getPrimaryModel = () => (process.env.GEMINI_PRIMARY_MODEL || DEFAULT_GEMINI_PRIMARY_MODEL).trim();
 export const getFallbackModels = () =>
-  (process.env.GEMINI_FALLBACK_MODELS || 'gemini-3.6-flash,gemini-3.5-flash-lite')
+  (process.env.GEMINI_FALLBACK_MODELS || DEFAULT_GEMINI_FALLBACK_MODELS)
     .split(',')
     .map((m) => m.trim())
-    .filter((m) => Boolean(m) && !DEPRECATED_MODELS.has(m));
+    .filter((m) => Boolean(m) && !DEPRECATED_GEMINI_MODELS.has(m));
 
 export const getGeminiModels = () => {
   const primary = getPrimaryModel();
   const fallbacks = getFallbackModels();
   const candidates = [...new Set([primary, ...fallbacks])].filter(
-    (m) => Boolean(m) && !DEPRECATED_MODELS.has(m)
+    (m) => Boolean(m) && !DEPRECATED_GEMINI_MODELS.has(m)
   );
   if (candidates.length === 0) {
     const err = new Error(`DEPRECATED_OR_EMPTY_MODELS: Primary model "${primary}" is deprecated and no valid fallbacks are configured.`);
@@ -217,16 +230,27 @@ export const generateWithModelFallback = async ({
   systemInstruction,
   json = false,
   parts = null,
+  history = null,
+  message = null,
   timeoutMs = 20000,
+  firstModelTimeoutMs = null,
+  maxAttemptsPerModel = null,
+  totalBudgetMs = null,
+  allowMockFallback = true,
+  signal = null,
 }) => {
+  const createAbortError = () => Object.assign(new Error('AI request cancelled by client'), { code: 'REQUEST_ABORTED' });
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
   let genAI;
   try {
-    if (process.env.NODE_ENV === 'test' && process.env.MOCK_AI === 'true') {
+    if (allowMockFallback && process.env.NODE_ENV === 'test' && process.env.MOCK_AI === 'true') {
       throw new Error('MOCK_AI enabled for test mode');
     }
     genAI = getGeminiClient();
   } catch (keyErr) {
-    if (process.env.NODE_ENV === 'test' && process.env.DISABLE_TEST_AI_FALLBACK !== 'true') {
+    if (allowMockFallback && process.env.NODE_ENV === 'test' && process.env.DISABLE_TEST_AI_FALLBACK !== 'true') {
       console.warn('[ai] Gemini API key not configured in test mode, using test mock fallback JSON:', keyErr.message);
       const mockText = JSON.stringify({
           evidence: {
@@ -323,34 +347,73 @@ export const generateWithModelFallback = async ({
   const errors = [];
   const failureCodes = [];
   const models = getGeminiModels();
-  const isFastTest = process.env.NODE_ENV === 'test';
-  const retryDelayMs = isFastTest ? 10 : 1000;
-  const rateLimitBaseDelayMs = isFastTest ? 15 : 2000;
+  const isFastTest = process.env.NODE_ENV === 'test' && Boolean(_testGeminiClientFactory);
+  const retryDelayMs = isFastTest ? 10 : 800;
+  const rateLimitBaseDelayMs = isFastTest ? 15 : 1500;
+  const deadlineAt = typeof totalBudgetMs === 'number' && totalBudgetMs > 0 ? Date.now() + totalBudgetMs : null;
 
-  for (const modelName of models) {
+  for (let modelIdx = 0; modelIdx < models.length; modelIdx++) {
+    const modelName = models[modelIdx];
+    const hasRemainingModels = modelIdx < models.length - 1;
     let attempts = 0;
-    const maxAttempts = 3;
+    const maxAttempts = maxAttemptsPerModel ?? (hasRemainingModels ? 2 : 3);
 
     while (attempts < maxAttempts) {
+      if (signal?.aborted) {
+        throw createAbortError();
+      }
+      let attemptTimeout = modelIdx === 0 && firstModelTimeoutMs ? firstModelTimeoutMs : timeoutMs;
+      if (deadlineAt !== null) {
+        const remainingMs = deadlineAt - Date.now();
+        if (remainingMs <= 150) {
+          errors.push(`${modelName}: total AI deadline budget exceeded`);
+          failureCodes.push('AI_TIMEOUT');
+          break;
+        }
+        const remainingModelsAfter = models.length - 1 - modelIdx;
+        const reserveForTailMs = remainingModelsAfter > 0 ? Math.min(remainingModelsAfter * 8500, Math.floor(remainingMs * 0.45)) : 0;
+        attemptTimeout = Math.max(150, Math.min(attemptTimeout, remainingMs - reserveForTailMs));
+      }
+
       let timerId = null;
+      let onAbort = null;
       try {
+        if (signal?.aborted) {
+          throw createAbortError();
+        }
         const genConfig = buildGenerationConfig(modelName, { json });
         const model = genAI.getGenerativeModel({
           model: modelName,
           ...(systemInstruction ? { systemInstruction } : {}),
           ...(genConfig ? { generationConfig: genConfig } : {}),
         });
-        const result = await Promise.race([
-          model.generateContent(parts || prompt),
+        const invokeGeneration = () => {
+          if (message !== null && history !== null) {
+            const chat = model.startChat({ history });
+            return chat.sendMessage(message);
+          }
+          return model.generateContent(parts || prompt);
+        };
+        const abortPromise = signal
+          ? new Promise((_, reject) => {
+              onAbort = () => reject(createAbortError());
+              signal.addEventListener('abort', onAbort, { once: true });
+            })
+          : null;
+        const races = [
+          invokeGeneration(),
           new Promise((_, reject) => {
             timerId = setTimeout(() => {
-              const timeoutErr = new Error(`AI generation timed out after ${timeoutMs}ms on ${modelName}`);
+              const timeoutErr = new Error(`AI generation timed out after ${attemptTimeout}ms on ${modelName}`);
               timeoutErr.code = 'AI_TIMEOUT';
               reject(timeoutErr);
-            }, timeoutMs);
+            }, attemptTimeout);
           }),
-        ]);
+          ...(abortPromise ? [abortPromise] : []),
+        ];
+        const result = await Promise.race(races);
         if (timerId) clearTimeout(timerId);
+        if (onAbort && signal) signal.removeEventListener('abort', onAbort);
 
         const text = extractGeminiText(result.response);
         if (!text) {
@@ -378,27 +441,34 @@ export const generateWithModelFallback = async ({
         return { text, parsed, result, modelName };
       } catch (error) {
         if (timerId) clearTimeout(timerId);
+        if (onAbort && signal) signal.removeEventListener('abort', onAbort);
+        if (error?.code === 'REQUEST_ABORTED' || signal?.aborted) {
+          throw error?.code === 'REQUEST_ABORTED' ? error : createAbortError();
+        }
         attempts++;
         const errMsg = sanitizeAiErrorMessage(error.message || '');
-        const isNotFound = errMsg.includes('404') || errMsg.toLowerCase().includes('not found') || errMsg.includes('INVALID_ARGUMENT');
-        const isTimeout = error.code === 'AI_TIMEOUT' || errMsg.toLowerCase().includes('timed out');
-        const isRateLimit = errMsg.includes('429') || errMsg.toLowerCase().includes('quota') || errMsg.toLowerCase().includes('resource_exhausted');
+        const lowerErr = errMsg.toLowerCase();
+        const isNotFound = errMsg.includes('404') || lowerErr.includes('not found') || errMsg.includes('INVALID_ARGUMENT') || errMsg.includes('400');
+        const isTimeout = error.code === 'AI_TIMEOUT' || lowerErr.includes('timed out');
+        const isRateLimit = errMsg.includes('429') || lowerErr.includes('quota') || lowerErr.includes('resource_exhausted');
+        const isServiceUnavailable = errMsg.includes('503') || errMsg.includes('502') || lowerErr.includes('unavailable') || lowerErr.includes('overloaded');
         errors.push(`${modelName} (attempt ${attempts}): ${errMsg}`);
         failureCodes.push(
           isTimeout ? 'AI_TIMEOUT' : isNotFound ? 'AI_MODEL_UNAVAILABLE' : isRateLimit ? 'AI_RATE_LIMITED' : 'AI_PROVIDER_ERROR'
         );
 
-        if (isNotFound) {
-          // Model not found -> skip to next model immediately without retrying
+        // Fail over immediately when other configured models are ready
+        if (isNotFound || (hasRemainingModels && (isTimeout || isRateLimit || isServiceUnavailable))) {
           break;
         }
 
         if (isRateLimit && attempts < maxAttempts) {
           const waitTime = attempts * rateLimitBaseDelayMs;
+          if (deadlineAt !== null && Date.now() + waitTime >= deadlineAt) break;
           console.warn(`[ai] Rate limit hit on ${modelName}. Retrying in ${waitTime}ms...`);
           await delay(waitTime);
         } else if (!isRateLimit && attempts < maxAttempts) {
-          // Transient network error or timeout -> retry same model
+          if (deadlineAt !== null && Date.now() + retryDelayMs >= deadlineAt) break;
           await delay(retryDelayMs);
         } else {
           break;
@@ -421,12 +491,6 @@ export const generateWithModelFallback = async ({
   failure.code = primaryFailureCode;
   failure.reasonCode = uniqueCodes[uniqueCodes.length - 1] || 'AI_PROVIDER_ERROR';
   throw failure;
-};
-
-const buildAiFallback = (message, profile) => {
-  const name = profile?.userId?.name || 'there';
-  const skills = profile?.skills?.length ? ` I can see skills like ${profile.skills.slice(0, 5).join(', ')} in your profile.` : '';
-  return `Hi ${name}. I could not reach the live Gemini service right now, but I saved your message and can still help you move forward.${skills}\n\nFor: "${message}"\n\nStart with one concrete next step, add evidence to your profile or resume, and come back once the AI service is available for deeper personalized analysis.`;
 };
 
 // Build a rich system context string from the user's real data
@@ -514,28 +578,28 @@ const extractResumeText = async (buffer, mimeType) => {
 
 // ─── SEND a chat message ──────────────────────────────────────────────────────
 export const sendChatMessage = async (req, res) => {
-  let conversation = null;
-  let profile = null;
   try {
-    const { message, conversationId, type = 'general' } = req.body;
+    const { message, conversationId, type = 'general' } = req.body || {};
 
     if (!message?.trim()) {
       return res.status(400).json({ success: false, message: 'Message cannot be empty' });
     }
 
-    // Fetch user context in parallel
+    // Fetch user context in parallel when DB/mocked models are active
     const [profileDoc, latestAnalytics] = await Promise.all([
-      Profile.findOne({ userId: req.user._id }).populate('userId', 'name role department semester'),
-      Analytics.findOne({ userId: req.user._id, period: 'monthly' }).sort({ periodStart: -1 }),
+      canUseModelMethod(Profile, 'findOne')
+        ? Profile.findOne({ userId: req.user._id }).populate('userId', 'name role department semester')
+        : null,
+      canUseModelMethod(Analytics, 'findOne')
+        ? Analytics.findOne({ userId: req.user._id, period: 'monthly' }).sort({ periodStart: -1 })
+        : null,
     ]);
-    profile = profileDoc;
 
     const rawConvId = conversationId && String(conversationId).trim();
     const useExisting = Boolean(rawConvId && mongoose.Types.ObjectId.isValid(rawConvId));
-
     const userContent = message.trim().slice(0, MAX_CHAT_MESSAGE_CHARS);
 
-    // Find or create conversation
+    let conversation = null;
     if (useExisting) {
       conversation = await AiChatHistory.findOne({
         _id: rawConvId,
@@ -545,106 +609,168 @@ export const sendChatMessage = async (req, res) => {
       if (!conversation) {
         return res.status(404).json({ success: false, message: 'Conversation not found' });
       }
-    } else {
-      conversation = await AiChatHistory.create({
-        userId: req.user._id,
-        type,
-        title: message.trim().slice(0, 60) + (message.trim().length > 60 ? '...' : ''),
-        messages: [],
-      });
-    }
-
-    // Build Gemini history from stored messages (validated for SDK rules)
-    const systemContext = buildUserContext(profile, latestAnalytics);
-    const historyForGemini = buildGeminiHistory(conversation.messages);
-
-    let aiResponse = '';
-    let usageTokens = 0;
-    try {
-      const genAI = getGeminiClient();
-      const primaryModel = getPrimaryModel();
-      const genConfig = buildGenerationConfig(primaryModel);
-      const model = genAI.getGenerativeModel({
-        model: primaryModel,
-        systemInstruction: systemContext,
-        ...(genConfig ? { generationConfig: genConfig } : {}),
-      });
-      const chat = model.startChat({ history: historyForGemini });
-      const result = await Promise.race([
-        chat.sendMessage(userContent),
-        new Promise((_, reject) =>
-          setTimeout(() => reject(new Error('AI chat response timed out after 25s')), 25000)
-        ),
-      ]);
-      aiResponse = extractGeminiText(result.response);
-      usageTokens = result.response.usageMetadata?.totalTokenCount || 0;
-    } catch (e) {
-      console.warn('[ai] Primary chat path failed, using fallback models:', e.message);
-      try {
-        const { text, result } = await generateWithModelFallback({
-          prompt: `${systemContext}\n\nStudent message: ${userContent}`,
+      if ((conversation.messages?.length || 0) >= 99) {
+        return res.status(400).json({
+          success: false,
+          code: 'CONVERSATION_LIMIT_REACHED',
+          message: 'This conversation has reached its message limit. Start a New Chat to continue.',
         });
-        aiResponse = text;
-        usageTokens = result?.response?.usageMetadata?.totalTokenCount || 0;
-      } catch (fallbackErr) {
-        console.warn('[ai] Fallback models also failed or timed out:', fallbackErr.message);
       }
     }
 
+    // Build Gemini history from stored messages (validated for SDK turn rules)
+    const systemContext = buildUserContext(profileDoc, latestAnalytics);
+    const historyForGemini = buildGeminiHistory(conversation?.messages || []);
+
+    const firstModelTimeoutMs = Number(process.env.AI_CHAT_FIRST_MODEL_TIMEOUT_MS) || 12000;
+    const modelTimeoutMs = Number(process.env.AI_CHAT_MODEL_TIMEOUT_MS) || 20000;
+    const totalBudgetMs = Number(process.env.AI_CHAT_TOTAL_BUDGET_MS) || 42000;
+
+    let aiResponse = '';
+    let usageTokens = 0;
+    let modelUsed = getPrimaryModel();
+
+    const abortController = new AbortController();
+    const onClientClose = () => {
+      if (!res?.writableFinished && !res?.writableEnded) abortController.abort();
+    };
+    res?.on?.('close', onClientClose);
+
+    try {
+      const { text, result, modelName } = await generateWithModelFallback({
+        systemInstruction: systemContext,
+        history: historyForGemini,
+        message: userContent,
+        timeoutMs: modelTimeoutMs,
+        firstModelTimeoutMs,
+        maxAttemptsPerModel: 1,
+        totalBudgetMs,
+        allowMockFallback: false,
+        signal: abortController.signal,
+      });
+      aiResponse = String(text || '').trim();
+      usageTokens = result?.response?.usageMetadata?.totalTokenCount || 0;
+      modelUsed = modelName || modelUsed;
+    } catch (aiErr) {
+      const code = aiErr.code || 'AI_SERVICE_UNAVAILABLE';
+      if (code === 'REQUEST_ABORTED') {
+        if (res?.writableEnded || res?.destroyed) return;
+        return res.status(499).json({
+          success: false,
+          code,
+          message: 'AI Coach request was cancelled.',
+        });
+      }
+      console.warn(`[ai] sendChatMessage failed (${code}): ${sanitizeAiErrorMessage(aiErr.message)}`);
+
+      if (code === 'GEMINI_API_KEY_NOT_CONFIGURED') {
+        return res.status(503).json({
+          success: false,
+          code,
+          message: 'AI Coach is currently unavailable because Gemini is not configured.',
+        });
+      }
+      if (code === 'AI_TIMEOUT') {
+        return res.status(504).json({
+          success: false,
+          code,
+          message: 'AI Coach took too long to respond. Please retry.',
+        });
+      }
+      if (code === 'AI_RATE_LIMITED' || aiErr.reasonCode === 'AI_RATE_LIMITED') {
+        return res.status(503).json({
+          success: false,
+          code: 'AI_RATE_LIMITED',
+          message: 'AI Coach is temporarily busy due to high demand. Please retry in a moment.',
+        });
+      }
+      return res.status(503).json({
+        success: false,
+        code,
+        message: 'AI Coach service is temporarily unavailable. Your conversation history was preserved — please retry.',
+      });
+    } finally {
+      if (typeof res?.off === 'function') res.off('close', onClientClose);
+      else if (typeof res?.removeListener === 'function') res.removeListener('close', onClientClose);
+    }
+
     if (!aiResponse) {
-      aiResponse = buildAiFallback(userContent, profile);
+      return res.status(503).json({
+        success: false,
+        code: 'MALFORMED_AI_RESPONSE',
+        message: 'AI Coach returned an empty response. Please retry.',
+      });
     }
 
     aiResponse = aiResponse.slice(0, MAX_CHAT_MESSAGE_CHARS);
+    const title = userContent.slice(0, 60) + (userContent.length > 60 ? '...' : '');
 
-    conversation.messages.push(
-      { role: 'user',  content: userContent },
-      { role: 'model', content: aiResponse }
-    );
-    conversation.messageCount = conversation.messages.length;
-    if (usageTokens) conversation.totalTokensUsed += usageTokens;
-    await conversation.save();
+    if (!conversation) {
+      conversation = await AiChatHistory.create({
+        userId: req.user._id,
+        type,
+        title,
+        modelUsed,
+        messages: [
+          { role: 'user', content: userContent },
+          { role: 'model', content: aiResponse },
+        ],
+        messageCount: 2,
+        totalTokensUsed: usageTokens || 0,
+      });
+    } else {
+      conversation.messages.push(
+        { role: 'user', content: userContent },
+        { role: 'model', content: aiResponse }
+      );
+      conversation.messageCount = conversation.messages.length;
+      conversation.modelUsed = modelUsed;
+      if (usageTokens) conversation.totalTokensUsed += usageTokens;
+      await conversation.save();
+    }
 
     return res.json({
       success: true,
       response: aiResponse,
       conversationId: conversation._id,
       messageCount: conversation.messageCount,
+      modelUsed,
     });
   } catch (error) {
-    if (conversation) {
-      try {
-        const fallback = buildAiFallback(String(req.body.message || '').trim(), profile).slice(0, MAX_CHAT_MESSAGE_CHARS);
-        const userLine = String(req.body.message || '').trim().slice(0, MAX_CHAT_MESSAGE_CHARS);
-        await AiChatHistory.updateOne(
-          { _id: conversation._id, userId: req.user._id },
-          {
-            $push: {
-              messages: {
-                $each: [
-                  { role: 'user', content: userLine },
-                  { role: 'model', content: fallback },
-                ],
-              },
-            },
-            $inc: { messageCount: 2 },
-          }
-        );
-        const updated = await AiChatHistory.findById(conversation._id).select('messageCount');
-        return res.json({
-          success: true,
-          degraded: true,
-          response: fallback,
-          conversationId: conversation._id,
-          messageCount: updated?.messageCount ?? 0,
-        });
-      } catch (persistErr) {
-        console.error('[ai] Failed to persist fallback chat:', persistErr);
-      }
-    }
-    console.error('sendChatMessage error:', error);
+    console.error('sendChatMessage error:', sanitizeAiErrorMessage(error.message));
     return res.status(500).json({ success: false, message: 'AI request failed. Please try again.' });
   }
+};
+
+const DEFAULT_RECOMMENDATIONS = Object.freeze([
+  { text: 'Complete your profile and add recent activities for stronger recommendations.', priority: 'high', category: 'academic' },
+  { text: 'Sync at least one coding profile so your technical growth can be tracked.', priority: 'medium', category: 'coding' },
+  { text: 'Upload your latest resume to unlock ATS scoring and gap analysis.', priority: 'medium', category: 'career' },
+  { text: 'Log a short study session today to build streak-based learning analytics.', priority: 'low', category: 'wellness' },
+]);
+
+const normalizeRecommendationsPayload = (raw) => {
+  const list = Array.isArray(raw) ? raw : Array.isArray(raw?.recommendations) ? raw.recommendations : [];
+  const cleaned = list
+    .map((item) => {
+      if (typeof item === 'string') {
+        const text = item.trim();
+        return text ? { text, priority: 'medium', category: 'career' } : null;
+      }
+      if (!item || typeof item !== 'object') return null;
+      const text = typeof item.text === 'string'
+        ? item.text.trim()
+        : typeof item.recommendation === 'string'
+          ? item.recommendation.trim()
+          : '';
+      if (!text) return null;
+      const rawPriority = typeof item.priority === 'string' ? item.priority.toLowerCase().trim() : 'medium';
+      const priority = ['high', 'medium', 'low'].includes(rawPriority) ? rawPriority : 'medium';
+      const category = typeof item.category === 'string' && item.category.trim() ? item.category.trim() : 'career';
+      return { text, priority, category };
+    })
+    .filter(Boolean);
+  return cleaned.length > 0 ? cleaned : [...DEFAULT_RECOMMENDATIONS];
 };
 
 // ─── GET personalized recommendations ────────────────────────────────────────
@@ -675,16 +801,19 @@ Format your response as a JSON array with this exact structure:
 ]
 Return ONLY the JSON array, no other text.`;
 
-    const { text } = await generateWithModelFallback({ prompt, systemInstruction: systemContext, json: true });
-    let recommendations = [];
+    const totalBudgetMs = Number(process.env.AI_RECOMMENDATIONS_TOTAL_BUDGET_MS) || 25000;
+    const { text } = await generateWithModelFallback({
+      prompt,
+      systemInstruction: systemContext,
+      json: true,
+      totalBudgetMs,
+    });
+    let recommendations = [...DEFAULT_RECOMMENDATIONS];
 
     try {
-      recommendations = parseJsonResponse(text);
+      recommendations = normalizeRecommendationsPayload(parseJsonResponse(text));
     } catch {
-      // If JSON parsing fails, return a safe fallback
-      recommendations = [
-        { text: 'Complete your profile to get personalized AI recommendations.', priority: 'high', category: 'academic' },
-      ];
+      recommendations = [...DEFAULT_RECOMMENDATIONS];
     }
 
     return res.json({ success: true, recommendations });
@@ -693,12 +822,7 @@ Return ONLY the JSON array, no other text.`;
     return res.json({
       success: true,
       degraded: true,
-      recommendations: [
-        { text: 'Complete your profile and add recent activities for stronger recommendations.', priority: 'high', category: 'academic' },
-        { text: 'Sync at least one coding profile so your technical growth can be tracked.', priority: 'medium', category: 'coding' },
-        { text: 'Upload your latest resume to unlock ATS scoring and gap analysis.', priority: 'medium', category: 'career' },
-        { text: 'Log a short study session today to build streak-based learning analytics.', priority: 'low', category: 'wellness' },
-      ],
+      recommendations: [...DEFAULT_RECOMMENDATIONS],
     });
   }
 };
@@ -743,6 +867,18 @@ Return ONLY the JSON, no other text.`;
       roadmap = parseJsonResponse(text);
     } catch {
       return res.status(500).json({ success: false, message: 'AI returned malformed roadmap. Try again.' });
+    }
+    if (!roadmap || typeof roadmap !== 'object' || !Array.isArray(roadmap.weeks)) {
+      roadmap = {
+        title: `Roadmap for ${goal}`,
+        overview: 'Structured weekly learning plan.',
+        weeks: [
+          { weekNumber: 1, theme: 'Foundation', topics: ['Clarify goal', 'Assess current skills'], resources: ['Official documentation and one beginner project'], milestone: 'Create a baseline plan', estimatedHours: 5 },
+          { weekNumber: 2, theme: 'Practice', topics: ['Core concepts', 'Small exercises'], resources: ['Practice platform or course module'], milestone: 'Finish one small deliverable', estimatedHours: 6 },
+        ],
+        prerequisites: ['Consistent weekly schedule'],
+        finalOutcome: 'A visible project or profile improvement aligned with your goal.',
+      };
     }
 
     // Save as a chat history item so user can refer back to it
@@ -989,9 +1125,11 @@ export const analyzeResume = async (req, res) => {
       return res.json({ success: true, analysis });
     }
 
-    // Mark as processing
-    analysis.analysisStatus = 'processing';
-    await analysis.save();
+    // Mark as processing atomically so concurrent retries cannot trigger Mongoose VersionError
+    await ResumeAnalysis.updateOne(
+      { _id: analysis._id, userId: req.user._id, analysisStatus: { $ne: 'completed' } },
+      { $set: { analysisStatus: 'processing', analysisError: null } }
+    );
 
     const startTime = Date.now();
 
@@ -1301,13 +1439,6 @@ You must return VALID JSON ONLY with this exact schema:
     analysis.analysisError = null;
     analysis.analysisDurationMs = Date.now() - startTime;
 
-    // Atomically demote previous analyses to isCurrent: false and promote this one
-    await ResumeAnalysis.updateMany(
-      { userId: req.user._id, _id: { $ne: analysis._id }, isCurrent: true },
-      { $set: { isCurrent: false } }
-    );
-    analysis.isCurrent = true;
-    await analysis.save();
 
     // 9. Update Profile & Recalculate Placement Readiness
     const profileUpdate = {
@@ -1324,15 +1455,7 @@ You must return VALID JSON ONLY with this exact schema:
       },
     };
 
-    // Legitimately extracted GPA (no arbitrary 8.5 fallback)
-    const extractedGPA = cInfo.education?.[0]?.cgpa;
-    if (extractedGPA != null) {
-      const gpaNum = parseFloat(extractedGPA);
-      if (!isNaN(gpaNum) && gpaNum > 0) {
-        profileUpdate.gpa = gpaNum <= 10 ? gpaNum : (gpaNum / 10);
-      }
-    }
-
+    // Resume extraction cannot attest or overwrite self-reported academic records.
     const profileAddToSet = {};
     if (evidence.technicalSkills?.length > 0) {
       profileAddToSet.skills = { $each: [...new Set(evidence.technicalSkills)].slice(0, 20) };
@@ -1345,28 +1468,72 @@ You must return VALID JSON ONLY with this exact schema:
       if (linkedin) profileUpdate['socialLinks.linkedin'] = linkedin;
     }
 
-    const updatedProfile = await Profile.findOneAndUpdate(
+    const analysisUpdate = {
+      extractedText: analysis.extractedText,
+      model: analysis.model,
+      promptVersion: analysis.promptVersion,
+      analysisVersion: analysis.analysisVersion,
+      evidenceSchemaVersion: analysis.evidenceSchemaVersion,
+      analysisTimestamp: analysis.analysisTimestamp,
+      careerTrackAtAnalysis: analysis.careerTrackAtAnalysis,
+      extractedEvidenceHash: analysis.extractedEvidenceHash,
+      sections: analysis.sections,
+      experience: analysis.experience,
+      technicalSkills: analysis.technicalSkills,
+      projects: analysis.projects,
+      qualitySignals: analysis.qualitySignals,
+      keywordAlignment: analysis.keywordAlignment,
+      fieldConfidence: analysis.fieldConfidence,
+      overallScore: analysis.overallScore,
+      atsScore: analysis.atsScore,
+      dimensionCoverage: analysis.dimensionCoverage,
+      skillsDetected: analysis.skillsDetected,
+      parsedData: analysis.parsedData,
+      analysisStatus: 'completed',
+      analysisError: null,
+      analysisDurationMs: analysis.analysisDurationMs,
+      isCurrent: true,
+      ...(analysis.summary !== undefined ? { summary: analysis.summary } : {}),
+      ...(analysis.strengths !== undefined ? { strengths: analysis.strengths } : {}),
+      ...(analysis.improvements !== undefined ? { improvements: analysis.improvements } : {}),
+      ...(analysis.skillGaps !== undefined ? { skillGaps: analysis.skillGaps } : {}),
+      ...(analysis.recommendedRoles !== undefined ? { recommendedRoles: analysis.recommendedRoles } : {}),
+      ...(analysis.keywordsToAdd !== undefined ? { keywordsToAdd: analysis.keywordsToAdd } : {}),
+    };
+
+    let updatedAnalysis = analysis;
+    const updatedProfile = await withTransaction(async session => {
+      await lockDocumentReference(analysis.fileUrl, session, req.user._id);
+      await ResumeAnalysis.updateMany({ userId: req.user._id, _id: { $ne: analysis._id }, isCurrent: true }, { $set: { isCurrent: false } }, { session });
+      updatedAnalysis = await ResumeAnalysis.findOneAndUpdate(
+        { _id: analysis._id, userId: req.user._id },
+        { $set: analysisUpdate },
+        { new: true, session }
+      );
+      return Profile.findOneAndUpdate(
       { userId: req.user._id },
       {
         $set: profileUpdate,
         ...(Object.keys(profileAddToSet).length ? { $addToSet: profileAddToSet } : {}),
       },
-      { new: true, upsert: true }
-    );
+      { new: true, upsert: true, session }
+      );
+    });
 
     // Trigger placement score recalculation idempotently
     try {
       await recalculateAndSavePlacementScore(updatedProfile._id, 'RESUME_ANALYSIS_COMPLETED', {
-        resumeAnalysis: analysis,
+        resumeAnalysis: updatedAnalysis,
       });
     } catch (recalcErr) {
       console.warn('[aiController] Placement score recalculation after resume analysis warning:', recalcErr.message);
     }
 
-    return res.json({ success: true, analysis });
+    return res.json({ success: true, analysis: updatedAnalysis });
 
   } catch (error) {
-    console.error('analyzeResume error:', error);
+    if (error.statusCode) return res.status(error.statusCode).json({ success: false, message: error.message });
+    console.error('analyzeResume error:', error.name);
     const errorCode = error.code || (
       error.message.includes('PDF_APPEARS_SCANNED') ? 'PDF_APPEARS_SCANNED' :
       error.message.includes('PDF_RETRIEVAL_FAILED') ? 'PDF_RETRIEVAL_FAILED' :
@@ -1380,22 +1547,11 @@ You must return VALID JSON ONLY with this exact schema:
     if (req.body.analysisId) {
       // Mark this analysis as failed and NOT current
       await ResumeAnalysis.updateOne(
-        { _id: req.body.analysisId },
+        { _id: req.body.analysisId, userId: req.user._id, analysisStatus: { $ne: 'completed' } },
         { $set: { analysisStatus: 'failed', analysisError: errorCode, isCurrent: false } }
       );
 
-      // Restore Profile.resumeUrl to previous valid analysis if one exists
-      const priorValid = await ResumeAnalysis.findOne({
-        userId: req.user._id,
-        isCurrent: true,
-        analysisStatus: 'completed',
-      });
-      if (priorValid) {
-        await Profile.updateOne(
-          { userId: req.user._id },
-          { $set: { resumeUrl: priorValid.fileUrl, resumeUpdatedAt: priorValid.createdAt } }
-        );
-      }
+      // Upload preserves the previous current version. A failed worker must not restore a withdrawn pointer.
     }
 
     return res.status(500).json({
@@ -1416,9 +1572,15 @@ export const extractCertificate = async (req, res) => {
       return res.status(400).json({ success: false, message: 'fileUrl is required' });
     }
 
+    if (isForeignEnvironmentDocumentUrl(fileUrl)) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Cross-environment document URL is not permitted' });
+    }
+
+    const asset = mongoose.connection.readyState === 1 ? await findAsset(fileUrl) : null;
+    if (mongoose.connection.readyState === 1 && (asset?.withdrawn || await isWithdrawn(fileUrl))) return res.status(410).json({ success: false, message: 'Certificate was withdrawn' });
     // Cross-tenant isolation check when user-partitioned path is present
-    const userMatch = fileUrl.match(/(?:scholrmind|uploads)\/(?:resumes|certificates|activity-proofs)\/([a-f0-9]{24})/i);
-    if (userMatch && userMatch[1].toLowerCase() !== req.user._id.toString().toLowerCase() && !['admin', 'faculty'].includes(req.user.role)) {
+    const matchedOwnerId = extractDocumentOwnerId(fileUrl);
+    if (matchedOwnerId && matchedOwnerId.toLowerCase() !== req.user._id.toString().toLowerCase()) {
       return res.status(403).json({ success: false, message: 'Forbidden: You are not authorized to extract another user\'s certificate' });
     }
 
@@ -1454,15 +1616,44 @@ export const extractCertificate = async (req, res) => {
       documentBufferCache.set(req.user._id, fileUrl, buffer, resolvedMime);
     }
 
-    // Reuse existing subdocument by certificationId or sourceFileUrl to avoid duplicates on retry,
+    if (mongoose.connection.readyState === 1) {
+      const matchesCertUrl = (c) =>
+        c.sourceFileUrl === fileUrl || (!c.sourceFileUrl && c.credentialUrl === fileUrl);
+      activeCertId = await withTransaction(async session => {
+        await lockDocumentReference(fileUrl, session, req.user._id);
+        const profile = await Profile.findOne({ userId: req.user._id }).select('certifications').session(session);
+        if (!profile) throw Object.assign(new Error('Profile unavailable'), { statusCode: 404 });
+        if (activeCertId) {
+          const existingById = profile.certifications.id(activeCertId);
+          if (!existingById || !matchesCertUrl(existingById)) {
+            throw Object.assign(new Error('Certificate reference has changed'), { statusCode: 409 });
+          }
+          return String(existingById._id);
+        }
+        const existing = profile.certifications.find(matchesCertUrl);
+        if (existing) return String(existing._id);
+        const id = new mongoose.Types.ObjectId();
+        await Profile.updateOne({ _id: profile._id }, { $push: { certifications: {
+          _id: id, title: 'Certificate (Processing...)', sourceFileUrl: fileUrl, credentialUrl: fileUrl,
+          providerAssetId: asset?.providerId, status: 'pending', extractionStatus: 'processing',
+        } } }, { session, runValidators: true });
+        return String(id);
+      });
+    }
+    // Reuse existing subdocument by certificationId, sourceFileUrl, or legacy credentialUrl to avoid duplicates on retry,
     // and transition state explicitly: pending -> processing -> succeeded | failed.
     if (!activeCertId && canUseModelMethod(Profile, 'findOne')) {
       try {
         const existingProfile = await Profile.findOne({
           userId: req.user._id,
-          'certifications.sourceFileUrl': fileUrl,
+          $or: [
+            { 'certifications.sourceFileUrl': fileUrl },
+            { 'certifications.credentialUrl': fileUrl },
+          ],
         }).select('certifications');
-        const matched = existingProfile?.certifications?.find((c) => c.sourceFileUrl === fileUrl);
+        const matched = existingProfile?.certifications?.find(
+          (c) => c.sourceFileUrl === fileUrl || (!c.sourceFileUrl && c.credentialUrl === fileUrl)
+        );
         if (matched?._id) {
           activeCertId = matched._id.toString();
         }
@@ -1474,7 +1665,7 @@ export const extractCertificate = async (req, res) => {
     if (activeCertId && canUseModelMethod(Profile, 'updateOne')) {
       try {
         await Profile.updateOne(
-          { userId: req.user._id, 'certifications._id': activeCertId },
+          { userId: req.user._id, certifications: { $elemMatch: { _id: activeCertId, extractionStatus: { $ne: 'succeeded' } } } },
           {
             $set: {
               'certifications.$.extractionStatus': 'processing',
@@ -1588,6 +1779,7 @@ Return ONLY valid JSON with this exact shape:
     };
 
     const cert = {
+      providerAssetId: asset?.providerId,
       title: extracted.title || 'Untitled Certificate',
       issuedBy: extracted.issuedBy || '',
       issuedDate: parseOptionalDate(extracted.issuedDate),
@@ -1611,6 +1803,7 @@ Return ONLY valid JSON with this exact shape:
         { userId: req.user._id, 'certifications._id': activeCertId },
         {
           $set: {
+            ...(asset && { 'certifications.$.providerAssetId': asset.providerId }),
             'certifications.$.title': cert.title,
             'certifications.$.issuedBy': cert.issuedBy,
             'certifications.$.issuedDate': cert.issuedDate,
@@ -1644,6 +1837,7 @@ Return ONLY valid JSON with this exact shape:
       ? profile?.certifications?.find((c) => c._id?.toString() === activeCertId.toString())
       : profile?.certifications?.[profile.certifications.length - 1];
 
+    if (mongoose.connection.readyState === 1 && !savedCert) return res.status(409).json({ success: false, message: 'Certificate changed during extraction' });
     return res.json({
       success: true,
       message: 'Certificate extracted and added to profile',
@@ -1654,6 +1848,7 @@ Return ONLY valid JSON with this exact shape:
       modelUsed: modelName,
     });
   } catch (error) {
+    if (error.statusCode) return res.status(error.statusCode).json({ success: false, message: error.message });
     const rawMsg = error?.message || '';
     const errCode =
       error?.code ||
@@ -1670,17 +1865,16 @@ Return ONLY valid JSON with this exact shape:
       AI_MODEL_UNAVAILABLE: 'Configured AI extraction model is unavailable. Please contact support or retry.',
       ALL_MODELS_FAILED: 'All configured AI models failed to process this certificate. Please retry shortly.',
     };
-    const sanitizedUserMsg = safeMessageMap[errCode] || sanitizeAiErrorMessage(rawMsg) || 'Certificate extraction failed';
+    const sanitizedUserMsg = safeMessageMap[errCode] || 'Certificate extraction failed; retry or contact support.';
 
-    console.error('extractCertificate error:', sanitizeAiErrorMessage(rawMsg));
+    console.error('Certificate extraction failed', { code: errCode, providerCode: error.reasonCode || null });
 
     if (activeCertId && canUseModelMethod(Profile, 'updateOne')) {
       try {
         await Profile.updateOne(
-          { userId: req.user._id, 'certifications._id': activeCertId },
+          { userId: req.user._id, certifications: { $elemMatch: { _id: activeCertId, extractionStatus: { $ne: 'succeeded' } } } },
           {
             $set: {
-              'certifications.$.title': 'Certificate Extraction Failed',
               'certifications.$.extractionStatus': 'failed',
               'certifications.$.extractionError': sanitizedUserMsg,
             },

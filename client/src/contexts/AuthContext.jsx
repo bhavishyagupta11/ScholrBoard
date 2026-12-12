@@ -57,8 +57,8 @@ const clearUserCache = () => {
 // ─── Provider ─────────────────────────────────────────────────────────────────
 
 export function AuthProvider({ children }) {
-  const [user, setUser]             = useState(() => getCachedUser());
-  const [loading, setLoading]       = useState(true);
+  const [user, setUser]             = useState(() => (getToken() ? getCachedUser() : null));
+  const [loading, setLoading]       = useState(() => Boolean(getToken()));
   const [role, setRole] = useState(localStorage.getItem('role') || null);
   const [error, setError]           = useState(null);
   const [resilientMode, setResilientMode] = useState(false);
@@ -78,7 +78,7 @@ export function AuthProvider({ children }) {
   // Listen for storage changes (cross-tab sync)
   useEffect(() => {
     const handleStorageChange = (e) => {
-      if (e.key === 'scholrmind_token' || e.key === CACHE_KEY || e.key === 'role' || e.key === 'isAuthenticated') {
+      if (e.key === null || e.key === 'scholrmind_token' || e.key === CACHE_KEY || e.key === 'role' || e.key === 'isAuthenticated') {
         const token = localStorage.getItem('scholrmind_token');
         const cachedUser = getCachedUser();
         
@@ -172,9 +172,11 @@ export function AuthProvider({ children }) {
 
   // Initial auth check on mount
   useEffect(() => {
+    let cancelled = false;
+
     const fetchMeWithRetry = async () => {
-      const maxRetries = 3;
-      const backoffs = [1000, 2000, 4000];
+      const maxRetries = 2;
+      const backoffs = [400, 800];
       
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
         const timestamp = new Date().toISOString();
@@ -205,18 +207,37 @@ export function AuthProvider({ children }) {
     const initAuth = async () => {
       const token = getToken();
       if (!token) {
-        setLoading(false);
+        clearUserCache();
+        if (!cancelled) {
+          setUser(null);
+          setResilientMode(false);
+          setLoading(false);
+        }
         return;
       }
 
       try {
         const res = await fetchMeWithRetry();
+        if (cancelled || !getToken()) {
+          if (!getToken()) {
+            clearUserCache();
+            if (!cancelled) setUser(null);
+          }
+          return;
+        }
         if (res.user) {
           cacheUser(res.user);
           setUser(res.user);
           setResilientMode(false);
         }
       } catch (err) {
+        if (cancelled || !getToken()) {
+          if (!getToken()) {
+            clearUserCache();
+            if (!cancelled) setUser(null);
+          }
+          return;
+        }
         const status = err.status;
         const isAuthError = status === 401 || status === 403;
 
@@ -236,11 +257,16 @@ export function AuthProvider({ children }) {
           }
         }
       } finally {
-        setLoading(false);
+        if (!cancelled) {
+          setLoading(false);
+        }
       }
     };
 
     initAuth();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // ─── Register ───────────────────────────────────────────────────────────────
