@@ -801,7 +801,13 @@ Format your response as a JSON array with this exact structure:
 ]
 Return ONLY the JSON array, no other text.`;
 
-    const { text } = await generateWithModelFallback({ prompt, systemInstruction: systemContext, json: true });
+    const totalBudgetMs = Number(process.env.AI_RECOMMENDATIONS_TOTAL_BUDGET_MS) || 25000;
+    const { text } = await generateWithModelFallback({
+      prompt,
+      systemInstruction: systemContext,
+      json: true,
+      totalBudgetMs,
+    });
     let recommendations = [...DEFAULT_RECOMMENDATIONS];
 
     try {

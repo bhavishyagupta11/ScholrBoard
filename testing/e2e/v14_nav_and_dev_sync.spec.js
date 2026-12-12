@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { loginViaUI, loadTestUsers } from '../helpers/auth.js';
-import { createHiddenInputParser, consumeHiddenInputChunk, extractResetToken } from '../scripts/verify-staging-acceptance.mjs';
+import { createHiddenInputParser, consumeHiddenInputChunk, extractResetToken, verifyDashboardRecommendationsUi } from '../scripts/verify-staging-acceptance.mjs';
 
 const API_BASE = process.env.E2E_API_URL || 'http://localhost:5000/api';
 
@@ -256,6 +256,107 @@ test.describe('V14 Navigation Responsiveness, Fault Isolation & Developer Sync R
     await page.goto('/student');
     await expect(recsCard.getByText('Ship an end-to-end portfolio deployment.')).toBeVisible();
     await expect(recsCard.getByText('HIGH PRIORITY')).toBeVisible();
+    expect(pageErrors).toEqual([]);
+  });
+
+  test('Dashboard issues single recommendations wave after profile hydration, handles slow and failed responses, and works with verifyDashboardRecommendationsUi in real Chromium', async ({ page }) => {
+    const pageErrors = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    let recsFinishedCount = 0;
+    let recsActiveCount = 0;
+    let mode = 'slow-ok';
+    page.on('requestfinished', (req) => {
+      if (req.url().endsWith('/api/ai/recommendations') && req.method() === 'GET') {
+        recsFinishedCount += 1;
+      }
+    });
+    await page.route(`${API_BASE}/ai/recommendations`, async (route) => {
+      recsActiveCount += 1;
+      if (mode === 'slow-ok') {
+        await new Promise((r) => setTimeout(r, 1200));
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            success: true,
+            degraded: false,
+            recommendations: [
+              { text: 'Complete one verified hackathon reflection.', priority: 'high', category: 'activities' },
+            ],
+          }),
+        }).catch(() => {});
+        return;
+      }
+      if (mode === 'api-500') {
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({ success: false, message: 'Recommendations service unavailable' }),
+        }).catch(() => {});
+        return;
+      }
+      await route.continue();
+    });
+
+    await loginViaUI(page, 'student');
+    const initialCard = page.locator('.card').filter({ hasText: 'AI Smart Suggestions' }).first();
+    await expect(initialCard.getByText('HIGH PRIORITY')).toBeVisible({ timeout: 5000 });
+    expect(recsFinishedCount).toBe(1);
+
+    await page.goto('/student/ai-chat');
+    await expect(page.locator('h1', { hasText: 'AI Coach' })).toBeVisible();
+
+    recsFinishedCount = 0;
+    recsActiveCount = 0;
+    const summary = await verifyDashboardRecommendationsUi(
+      page,
+      () => page.locator('aside a[href="/student/dashboard"], nav a[href="/student/dashboard"]').first().click(),
+      { timeoutMs: 10_000, uiTimeoutMs: 5000, phaseLabel: 'e2e_slow_recs' }
+    );
+    expect(summary.source).toBe('api');
+    expect(summary.count).toBe(1);
+    expect(recsFinishedCount).toBe(1);
+    expect(recsActiveCount).toBeLessThanOrEqual(2);
+    await expect(page.locator('.card').filter({ hasText: 'AI Smart Suggestions' }).first().getByText('Complete one verified hackathon reflection.')).toBeVisible();
+
+    // Cached-mode verifier check against already-settled DOM when no new API call happens
+    const cachedSummary = await verifyDashboardRecommendationsUi(
+      page,
+      async () => {},
+      { allowCached: true, timeoutMs: 2000, phaseLabel: 'e2e_cached_already_rendered' }
+    );
+    expect(cachedSummary.source).toBe('cache');
+
+    // API failure renders recoverable Retry UI without crashing page or blocking navigation away
+    mode = 'api-500';
+    await page.goto('/student/certificates');
+    await expect(page.locator('h1', { hasText: 'Certificates' })).toBeVisible();
+    await expect(
+      verifyDashboardRecommendationsUi(
+        page,
+        () => page.goto('/student', { waitUntil: 'domcontentloaded' }),
+        { timeoutMs: 5000, phaseLabel: 'e2e_api_500' }
+      )
+    ).rejects.toThrow(/HTTP 500/);
+
+    const recsCard = page.locator('.card').filter({ hasText: 'AI Smart Suggestions' }).first();
+    await expect(recsCard.getByText(/Recommendations service unavailable/i)).toBeVisible();
+    await expect(recsCard.getByRole('button', { name: 'Retry' }).first()).toBeVisible();
+    await page.goto('/student/placements');
+    await expect(page.locator('h1', { hasText: 'Career & Placements Portal' })).toBeVisible();
+
+    // Mid-wait browser/page closure in a separate tab fails explicitly without unhandledRejection
+    const extraPage = await page.context().newPage();
+    setTimeout(() => { extraPage.close().catch(() => {}); }, 80);
+    await expect(
+      verifyDashboardRecommendationsUi(
+        extraPage,
+        async () => {},
+        { timeoutMs: 5000, phaseLabel: 'e2e_tab_closed' }
+      )
+    ).rejects.toThrow(/Target page was closed/);
+
     expect(pageErrors).toEqual([]);
   });
 });

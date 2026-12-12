@@ -359,27 +359,241 @@ export function assertDashboardRecommendationsResponse(res, requestIdFallback = 
   };
 }
 
-/** Assert Student Dashboard triggers GET /api/ai/recommendations and renders normalized cards cleanly. */
-async function verifyDashboardRecommendationsUi(page, triggerNavigationFn) {
-  const recsUiPromise = page.waitForResponse(
-    (r) => r.url().endsWith('/api/ai/recommendations') && r.request().method() === 'GET',
-    { timeout: 75_000 }
-  );
-  await triggerNavigationFn();
-  const recsUiResp = await recsUiPromise;
-  const recsUiJson = await recsUiResp.json().catch(() => null);
-  assertDashboardRecommendationsResponse({
+const addSafeListener = (target, event, handler) => {
+  if (target && typeof target.on === 'function') {
+    target.on(event, handler);
+  }
+};
+
+const removeSafeListener = (target, event, handler) => {
+  if (!target) return;
+  if (typeof target.off === 'function') target.off(event, handler);
+  else if (typeof target.removeListener === 'function') target.removeListener(event, handler);
+};
+
+/**
+ * Execute a UI navigation/submission action with pre-registered response and page-lifecycle listeners.
+ * Never leaves an unawaited Playwright waitForResponse promise that can emit an unhandledRejection
+ * if the action fails or browser cleanup closes the page.
+ */
+export async function awaitResponseAcrossAction(page, {
+  predicate,
+  actionFn,
+  timeoutMs = 75_000,
+  phaseLabel = 'response_wait',
+  earlySettleCheckFn = null,
+} = {}) {
+  if (!page || page.isClosed?.()) {
+    throw new Error(`Target page was closed before ${phaseLabel}`);
+  }
+
+  let matched = null;
+  let lifecycleErr = null;
+  let notifyChange = null;
+
+  const wake = () => {
+    if (notifyChange) {
+      const fn = notifyChange;
+      notifyChange = null;
+      fn();
+    }
+  };
+
+  const context = typeof page.context === 'function' ? page.context() : null;
+  const browser = typeof context?.browser === 'function' ? context.browser() : null;
+
+  const onResponse = (res) => {
+    if (matched) return;
+    let ok = false;
+    try {
+      ok = Boolean(predicate(res));
+    } catch {
+      ok = false;
+    }
+    if (!ok) return;
+    const status = typeof res.status === 'function' ? res.status() : res.status;
+    const headers = typeof res.headers === 'function' ? res.headers() : {};
+    const requestId = headers['rndr-id'] || headers['x-request-id'] || 'none';
+    const jsonPromise = typeof res.json === 'function'
+      ? Promise.resolve().then(() => res.json()).catch(() => null)
+      : Promise.resolve(res.body ?? null);
+    matched = {
+      status,
+      headers,
+      requestId,
+      jsonPromise,
+      url: typeof res.url === 'function' ? res.url() : '',
+    };
+    wake();
+  };
+
+  const recordLifecycle = (reason) => {
+    if (!lifecycleErr) {
+      lifecycleErr = new Error(`${reason} during ${phaseLabel}`);
+    }
+    wake();
+  };
+
+  const onPageClose = () => recordLifecycle('Target page was closed');
+  const onPageCrash = () => recordLifecycle('Target page crashed');
+  const onContextClose = () => recordLifecycle('Target browser context was closed');
+  const onBrowserDisconnected = () => recordLifecycle('Target browser disconnected');
+
+  addSafeListener(page, 'response', onResponse);
+  addSafeListener(page, 'close', onPageClose);
+  addSafeListener(page, 'crash', onPageCrash);
+  addSafeListener(context, 'close', onContextClose);
+  addSafeListener(browser, 'disconnected', onBrowserDisconnected);
+
+  let waitTimer = null;
+  let pollTimer = null;
+
+  try {
+    try {
+      await actionFn();
+    } catch (navErr) {
+      const msg = navErr?.message || String(navErr);
+      throw new Error(`Action failed in ${phaseLabel}: ${msg}`, { cause: navErr });
+    }
+
+    const startedAt = Date.now();
+    while (!matched) {
+      if (lifecycleErr) throw lifecycleErr;
+      if (page.isClosed?.()) {
+        throw new Error(`Target page was closed during ${phaseLabel}`);
+      }
+
+      if (typeof earlySettleCheckFn === 'function') {
+        const settled = await earlySettleCheckFn();
+        if (matched) break;
+        if (lifecycleErr) throw lifecycleErr;
+        if (settled) {
+          return { matched: null, earlySettled: settled };
+        }
+      }
+
+      const elapsed = Date.now() - startedAt;
+      const remaining = timeoutMs - elapsed;
+      if (remaining <= 0) {
+        const currentUrl = typeof page.url === 'function' ? page.url() : 'unknown';
+        throw new Error(`Timed out after ${timeoutMs}ms waiting for response in ${phaseLabel} (url=${currentUrl})`);
+      }
+
+      const stepMs = typeof earlySettleCheckFn === 'function' ? Math.min(100, remaining) : remaining;
+      await new Promise((resolve) => {
+        notifyChange = resolve;
+        const done = () => {
+          notifyChange = null;
+          resolve();
+        };
+        if (typeof earlySettleCheckFn === 'function') {
+          pollTimer = setTimeout(done, stepMs);
+        } else {
+          waitTimer = setTimeout(done, stepMs);
+        }
+      });
+      if (waitTimer) {
+        clearTimeout(waitTimer);
+        waitTimer = null;
+      }
+      if (pollTimer) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+    }
+
+    return { matched, earlySettled: null };
+  } finally {
+    if (waitTimer) clearTimeout(waitTimer);
+    if (pollTimer) clearTimeout(pollTimer);
+    removeSafeListener(page, 'response', onResponse);
+    removeSafeListener(page, 'close', onPageClose);
+    removeSafeListener(page, 'crash', onPageCrash);
+    removeSafeListener(context, 'close', onContextClose);
+    removeSafeListener(browser, 'disconnected', onBrowserDisconnected);
+  }
+}
+
+/**
+ * Assert Student Dashboard triggers GET /api/ai/recommendations (or uses verified cached cards when allowCached=true)
+ * and renders normalized AI Smart Suggestions cleanly without leaving floating response waiters.
+ */
+export async function verifyDashboardRecommendationsUi(page, triggerNavigationFn, options = {}) {
+  const {
+    allowCached = false,
+    timeoutMs = 75_000,
+    uiTimeoutMs = 15_000,
+    phaseLabel = 'student_dashboard_recommendations',
+  } = options;
+
+  const isRecsResponse = (r) => {
+    try {
+      const url = typeof r.url === 'function' ? r.url() : String(r.url || '');
+      const method = typeof r.request === 'function' ? r.request()?.method?.() : r.method;
+      return method === 'GET' && new URL(url, 'https://placeholder.local').pathname.endsWith('/api/ai/recommendations');
+    } catch {
+      return false;
+    }
+  };
+
+  const getRecsCard = () => page.locator('.card').filter({ hasText: 'AI Smart Suggestions' }).first();
+
+  const tryReadCachedState = async () => {
+    const recsCard = getRecsCard();
+    let text = '';
+    try {
+      if (typeof recsCard.isVisible === 'function') {
+        const visible = await recsCard.isVisible().catch(() => false);
+        if (!visible) return null;
+      }
+      text = await recsCard.innerText().catch(() => '');
+    } catch {
+      return null;
+    }
+    if (!text) return null;
+    if (text.includes('AI recommendations unavailable')) {
+      throw new Error(`Dashboard AI Smart Suggestions rendered error state (${phaseLabel})`);
+    }
+    if (/\b(HIGH|MEDIUM|LOW) PRIORITY\b/i.test(text)) {
+      return { source: 'cache', rendered: true, count: null, degraded: false, requestId: 'cached' };
+    }
+    return null;
+  };
+
+  const { matched, earlySettled } = await awaitResponseAcrossAction(page, {
+    predicate: isRecsResponse,
+    actionFn: triggerNavigationFn,
+    timeoutMs,
+    phaseLabel,
+    earlySettleCheckFn: allowCached ? tryReadCachedState : null,
+  });
+
+  if (!matched && earlySettled) {
+    return earlySettled;
+  }
+
+  const recsUiJson = await matched.jsonPromise;
+  const summary = assertDashboardRecommendationsResponse({
     method: 'GET',
     pathname: '/ai/recommendations',
-    status: recsUiResp.status(),
-    requestId: recsUiResp.headers()['rndr-id'] || recsUiResp.headers()['x-request-id'] || 'none',
+    status: matched.status,
+    requestId: matched.requestId,
     json: recsUiJson,
   });
-  const recsCard = page.locator('.card').filter({ hasText: 'AI Smart Suggestions' }).first();
-  await recsCard.waitFor({ state: 'visible', timeout: 15_000 });
-  await recsCard.getByText(/\b(HIGH|MEDIUM|LOW) PRIORITY\b/i).first().waitFor({ state: 'visible', timeout: 15_000 });
+
+  if (page.isClosed?.()) {
+    throw new Error(`Target page was closed before AI Smart Suggestions card verification (${phaseLabel})`);
+  }
+
+  const recsCard = getRecsCard();
+  await recsCard.waitFor({ state: 'visible', timeout: uiTimeoutMs });
+  const preText = await recsCard.innerText();
+  assert(!preText.includes('AI recommendations unavailable'), `Dashboard AI Smart Suggestions unexpectedly rendered error state (${phaseLabel})`);
+  await recsCard.getByText(/\b(HIGH|MEDIUM|LOW) PRIORITY\b/i).first().waitFor({ state: 'visible', timeout: uiTimeoutMs });
   const recsText = await recsCard.innerText();
-  assert(!recsText.includes('AI recommendations unavailable'), 'Dashboard AI Smart Suggestions unexpectedly rendered error state');
+  assert(!recsText.includes('AI recommendations unavailable'), `Dashboard AI Smart Suggestions unexpectedly rendered error state (${phaseLabel})`);
+
+  return { source: 'api', ...summary };
 }
 
 export function createHiddenInputParser() {
@@ -494,7 +708,7 @@ async function resolveFrontendIpv4(hostname) {
   return aRecord?.data || null;
 }
 
-async function openStagingUiSession(chromium, frontendUrl, apiBase, runUiFlow) {
+export async function openStagingUiSession(chromium, frontendUrl, apiBase, runUiFlow) {
   const explicitRules = process.env.PW_HOST_RESOLVER_RULES;
   const attempts = [explicitRules ? [`--host-resolver-rules=${explicitRules}`] : []];
   let lastErr;
@@ -516,7 +730,7 @@ async function openStagingUiSession(chromium, frontendUrl, apiBase, runUiFlow) {
       }
       throw err;
     } finally {
-      await browser.close();
+      await browser.close().catch(() => {});
     }
   }
   throw lastErr;
@@ -533,34 +747,45 @@ export async function consumeResetLinkInBrowser({
     const pageErrors = [];
     const sawProd = [];
     const page = await browser.newPage();
-    page.on('pageerror', (e) => pageErrors.push(e.message));
-    page.on('request', (req) => {
-      const host = new URL(req.url()).hostname;
-      if (PROD_HOSTS.has(host)) sawProd.push(host);
-    });
-    await page.goto(`${frontendUrl}/reset-password?token=${encodeURIComponent(resetToken)}`, { waitUntil: 'networkidle' });
-    await page.locator('#new-password').fill(newPassword);
-    await page.locator('#confirm-new-password').fill(newPassword);
-    const resetRespPromise = page.waitForResponse(
-      (r) => r.url().endsWith('/api/auth/reset-password') && r.request().method() === 'POST',
-      { timeout: 30_000 }
-    );
-    await page.getByRole('button', { name: 'Reset Password' }).click();
-    const resetResp = await resetRespPromise;
-    const reqId = resetResp.headers()['rndr-id'] || resetResp.headers()['x-request-id'] || 'none';
-    const respJson = await resetResp.json().catch(() => null);
-    if (resetResp.status() !== 200) {
-      const safe = sanitizeApiBody(respJson);
-      throw new Error(
-        `Browser /reset-password API returned HTTP ${resetResp.status()} (requestId=${reqId}, `
-        + `code=${safe.code || 'none'}, message=${JSON.stringify(safe.message)}, `
-        + `tokenLength=${resetToken.length}, hex64=${/^[0-9a-f]{64}$/i.test(resetToken)})`
-      );
+    try {
+      page.on('pageerror', (e) => pageErrors.push(e.message));
+      page.on('request', (req) => {
+        try {
+          const host = new URL(req.url()).hostname;
+          if (PROD_HOSTS.has(host)) sawProd.push(host);
+        } catch {
+          // Ignore non-standard URLs such as data: or about:
+        }
+      });
+      await page.goto(`${frontendUrl}/reset-password?token=${encodeURIComponent(resetToken)}`, { waitUntil: 'domcontentloaded' });
+      await page.locator('#new-password').waitFor({ state: 'visible', timeout: 15_000 });
+      await page.locator('#new-password').fill(newPassword);
+      await page.locator('#confirm-new-password').fill(newPassword);
+
+      const { matched: resetResp } = await awaitResponseAcrossAction(page, {
+        predicate: (r) => r.url().endsWith('/api/auth/reset-password') && r.request().method() === 'POST',
+        actionFn: () => page.getByRole('button', { name: 'Reset Password' }).click(),
+        timeoutMs: 30_000,
+        phaseLabel: 'browser_reset_password_submit',
+      });
+
+      const reqId = resetResp.requestId || 'none';
+      const respJson = await resetResp.jsonPromise;
+      if (resetResp.status !== 200) {
+        const safe = sanitizeApiBody(respJson);
+        throw new Error(
+          `Browser /reset-password API returned HTTP ${resetResp.status} (requestId=${reqId}, `
+          + `code=${safe.code || 'none'}, message=${JSON.stringify(safe.message)}, `
+          + `tokenLength=${resetToken.length}, hex64=${/^[0-9a-f]{64}$/i.test(resetToken)})`
+        );
+      }
+      await page.getByText('Password reset successful').waitFor({ state: 'visible', timeout: 15_000 });
+      assert(sawProd.length === 0, `Reset flow unexpectedly called production host(s): ${sawProd.join(', ')}`);
+      assert(pageErrors.length === 0, `Reset page emitted JS errors: ${pageErrors.join('; ')}`);
+      return { requestId: reqId };
+    } finally {
+      await page.close().catch(() => {});
     }
-    await page.getByText('Password reset successful').waitFor({ state: 'visible', timeout: 15_000 });
-    assert(sawProd.length === 0, `Reset flow unexpectedly called production host(s): ${sawProd.join(', ')}`);
-    assert(pageErrors.length === 0, `Reset page emitted JS errors: ${pageErrors.join('; ')}`);
-    return { requestId: reqId };
   });
 }
 
@@ -745,28 +970,37 @@ export async function runAcceptance() {
       let sawStg = false;
       let sawPrd = false;
       const context = await browser.newContext();
-      const page = await context.newPage();
-      page.on('pageerror', (e) => errors.push(e.message));
-      page.on('request', (req) => {
-        if (req.url().startsWith(apiBase)) sawStg = true;
-        if (req.url().includes('scholrboard.onrender.com')) sawPrd = true;
-      });
-      page.on('response', (res) => {
-        if (res.url().startsWith(apiBase) && res.status() >= 400) {
-          const pathname = new URL(res.url()).pathname;
-          const reqId = res.headers()['rndr-id'] || res.headers()['x-request-id'] || 'none';
-          apiFailures.push(`${res.request().method()} ${pathname} -> HTTP ${res.status()} (requestId=${reqId})`);
-        }
-      });
+      try {
+        const page = await context.newPage();
+        page.on('pageerror', (e) => errors.push(e.message));
+        page.on('request', (req) => {
+          if (req.url().startsWith(apiBase)) sawStg = true;
+          if (req.url().includes('scholrboard.onrender.com')) sawPrd = true;
+        });
+        page.on('response', (res) => {
+          if (res.url().startsWith(apiBase) && res.status() >= 400) {
+            const pathname = new URL(res.url()).pathname;
+            const reqId = res.headers()['rndr-id'] || res.headers()['x-request-id'] || 'none';
+            apiFailures.push(`${res.request().method()} ${pathname} -> HTTP ${res.status()} (requestId=${reqId})`);
+          }
+        });
 
-      await page.goto(`${frontendUrl}/login/student`, { waitUntil: 'networkidle' });
-      await page.locator('#student-login-email').fill(studentEmail);
-      await page.locator('#student-login-password').fill(studentPass);
-      await verifyDashboardRecommendationsUi(page, async () => {
-        await page.getByRole('button', { name: 'Sign in' }).click();
-        await page.waitForURL((u) => u.pathname === '/student' || u.pathname.startsWith('/student/dashboard'), { timeout: 25_000 });
-      });
-      return { sawStagingApi: sawStg, sawProdApi: sawPrd, uiErrors: errors, uiApiFailures: apiFailures };
+        await page.goto(`${frontendUrl}/login/student`, { waitUntil: 'domcontentloaded' });
+        await page.locator('#student-login-email').waitFor({ state: 'visible', timeout: 15_000 });
+        await page.locator('#student-login-email').fill(studentEmail);
+        await page.locator('#student-login-password').fill(studentPass);
+        await verifyDashboardRecommendationsUi(
+          page,
+          async () => {
+            await page.getByRole('button', { name: 'Sign in' }).click();
+            await page.waitForURL((u) => u.pathname === '/student' || u.pathname.startsWith('/student/dashboard'), { timeout: 25_000 });
+          },
+          { phaseLabel: 'recommendations_only_student_login' }
+        );
+        return { sawStagingApi: sawStg, sawProdApi: sawPrd, uiErrors: errors, uiApiFailures: apiFailures };
+      } finally {
+        await context.close().catch(() => {});
+      }
     });
     assert(
       uiResult.sawStagingApi && !uiResult.sawProdApi && uiResult.uiErrors.length === 0 && uiResult.uiApiFailures.length === 0,
@@ -1117,48 +1351,57 @@ export async function runAcceptance() {
       }
     });
 
-    await page.goto(`${frontendUrl}/login/faculty`, { waitUntil: 'networkidle' });
-    await page.locator('#faculty-login-email').fill(advisorEmail);
-    await page.locator('#faculty-login-password').fill(advisorPass);
-    await page.getByRole('button', { name: 'Sign in' }).click();
-    await page.waitForURL((u) => u.pathname.startsWith('/faculty'), { timeout: 25_000 });
-    await page.goto(`${frontendUrl}/faculty/od-approvals`, { waitUntil: 'networkidle' });
-    await page.getByRole('heading', { name: 'On-Duty (OD) Approvals' }).waitFor({ state: 'visible', timeout: 15_000 });
+    try {
+      await page.goto(`${frontendUrl}/login/faculty`, { waitUntil: 'domcontentloaded' });
+      await page.locator('#faculty-login-email').waitFor({ state: 'visible', timeout: 15_000 });
+      await page.locator('#faculty-login-email').fill(advisorEmail);
+      await page.locator('#faculty-login-password').fill(advisorPass);
+      await page.getByRole('button', { name: 'Sign in' }).click();
+      await page.waitForURL((u) => u.pathname.startsWith('/faculty'), { timeout: 25_000 });
+      await page.goto(`${frontendUrl}/faculty/od-approvals`, { waitUntil: 'domcontentloaded' });
+      await page.getByRole('heading', { name: 'On-Duty (OD) Approvals' }).waitFor({ state: 'visible', timeout: 15_000 });
 
-    await page.evaluate(() => localStorage.clear());
-    await page.goto(`${frontendUrl}/login/admin`, { waitUntil: 'networkidle' });
-    await page.locator('#admin-login-email').fill(adminEmail);
-    await page.locator('#admin-login-password').fill(adminPass);
-    await page.getByRole('button', { name: 'Sign in' }).click();
-    await page.waitForURL((u) => u.pathname.startsWith('/admin'), { timeout: 25_000 });
-    await page.goto(`${frontendUrl}/admin/support`, { waitUntil: 'networkidle' });
-    await page.getByRole('heading', { name: /Support Management/i }).waitFor({ state: 'visible', timeout: 15_000 });
+      await page.evaluate(() => localStorage.clear());
+      await page.goto(`${frontendUrl}/login/admin`, { waitUntil: 'domcontentloaded' });
+      await page.locator('#admin-login-email').waitFor({ state: 'visible', timeout: 15_000 });
+      await page.locator('#admin-login-email').fill(adminEmail);
+      await page.locator('#admin-login-password').fill(adminPass);
+      await page.getByRole('button', { name: 'Sign in' }).click();
+      await page.waitForURL((u) => u.pathname.startsWith('/admin'), { timeout: 25_000 });
+      await page.goto(`${frontendUrl}/admin/support`, { waitUntil: 'domcontentloaded' });
+      await page.getByRole('heading', { name: /Support Management/i }).waitFor({ state: 'visible', timeout: 15_000 });
 
-    await page.evaluate(() => localStorage.clear());
-    await page.goto(`${frontendUrl}/login/student`, { waitUntil: 'networkidle' });
-    await page.locator('#student-login-email').fill(studentEmail);
-    await page.locator('#student-login-password').fill(studentPass);
-    await page.getByRole('button', { name: 'Sign in' }).click();
-    await page.waitForURL((u) => u.pathname.startsWith('/student'), { timeout: 25_000 });
-    await page.goto(`${frontendUrl}/student/coding`, { waitUntil: 'networkidle' });
-    await page.locator('h1', { hasText: 'Coding Profiles' }).waitFor({ state: 'visible', timeout: 15_000 });
-    const ghCard = page.locator('.card').filter({ hasText: 'GitHub' }).first();
-    await ghCard.getByText(`@${qaGithubHandle}`, { exact: false }).waitFor({ state: 'visible', timeout: 10_000 });
-    await ghCard.getByText('Synced', { exact: true }).waitFor({ state: 'visible', timeout: 10_000 });
+      await page.evaluate(() => localStorage.clear());
+      await page.goto(`${frontendUrl}/login/student`, { waitUntil: 'domcontentloaded' });
+      await page.locator('#student-login-email').waitFor({ state: 'visible', timeout: 15_000 });
+      await page.locator('#student-login-email').fill(studentEmail);
+      await page.locator('#student-login-password').fill(studentPass);
+      await page.getByRole('button', { name: 'Sign in' }).click();
+      await page.waitForURL((u) => u.pathname.startsWith('/student'), { timeout: 25_000 });
+      await page.goto(`${frontendUrl}/student/coding`, { waitUntil: 'domcontentloaded' });
+      await page.locator('h1', { hasText: 'Coding Profiles' }).waitFor({ state: 'visible', timeout: 15_000 });
+      const ghCard = page.locator('.card').filter({ hasText: 'GitHub' }).first();
+      await ghCard.getByText(`@${qaGithubHandle}`, { exact: false }).waitFor({ state: 'visible', timeout: 10_000 });
+      await ghCard.getByText('Synced', { exact: true }).waitFor({ state: 'visible', timeout: 10_000 });
 
-    await page.goto(`${frontendUrl}/student/developer`, { waitUntil: 'networkidle' });
-    await page.locator('h1', { hasText: 'Developer Dashboard' }).waitFor({ state: 'visible', timeout: 15_000 });
-    const devText = await page.locator('body').innerText();
-    assert(!/GITHUB_TOKEN/i.test(devText), 'Developer Dashboard leaked GITHUB_TOKEN');
-    assert(!devText.includes('Partial Synchronization Notice'), 'Developer Dashboard unexpectedly showed Partial Synchronization Notice after SYNCED');
-    assert(devText.includes(String(report.checks.githubSync.developerScore)), `Developer Dashboard missing refreshed score ${report.checks.githubSync.developerScore}`);
-    assert(devText.includes('Last full sync:'), 'Developer Dashboard missing Last full sync timestamp');
-    assert(/GitHub:\s*[1-9]\d*%/.test(devText), 'Developer Dashboard missing non-zero GitHub weight percentage');
+      await page.goto(`${frontendUrl}/student/developer`, { waitUntil: 'domcontentloaded' });
+      await page.locator('h1', { hasText: 'Developer Dashboard' }).waitFor({ state: 'visible', timeout: 15_000 });
+      const devText = await page.locator('body').innerText();
+      assert(!/GITHUB_TOKEN/i.test(devText), 'Developer Dashboard leaked GITHUB_TOKEN');
+      assert(!devText.includes('Partial Synchronization Notice'), 'Developer Dashboard unexpectedly showed Partial Synchronization Notice after SYNCED');
+      assert(devText.includes(String(report.checks.githubSync.developerScore)), `Developer Dashboard missing refreshed score ${report.checks.githubSync.developerScore}`);
+      assert(devText.includes('Last full sync:'), 'Developer Dashboard missing Last full sync timestamp');
+      assert(/GitHub:\s*[1-9]\d*%/.test(devText), 'Developer Dashboard missing non-zero GitHub weight percentage');
 
-    await verifyDashboardRecommendationsUi(page, () =>
-      page.goto(`${frontendUrl}/student`, { waitUntil: 'networkidle' })
-    );
-    return { sawStagingApi: sawStg, sawProdApi: sawPrd, uiErrors: errors, uiApiFailures: apiFailures };
+      await verifyDashboardRecommendationsUi(
+        page,
+        () => page.goto(`${frontendUrl}/student`, { waitUntil: 'domcontentloaded' }),
+        { phaseLabel: 'step_7_student_dashboard_recommendations' }
+      );
+      return { sawStagingApi: sawStg, sawProdApi: sawPrd, uiErrors: errors, uiApiFailures: apiFailures };
+    } finally {
+      await context.close().catch(() => {});
+    }
   });
   assert(
     sawStagingApi && !sawProdApi && uiErrors.length === 0 && uiApiFailures.length === 0,

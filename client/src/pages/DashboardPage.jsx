@@ -11,7 +11,7 @@
  *
  * Built with reusable Dashboard UI Primitives (DashboardState, EmptyStateCard, ProgressChecklist)
  */
-import { lazy, Suspense, useEffect, useMemo, useState, useCallback } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useState, useCallback, useRef } from 'react';
 import { useProfile } from '../contexts/ProfileContext.jsx';
 import { Link } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext.jsx';
@@ -92,8 +92,10 @@ function StatCard({ label, value, sub, color, loading, innerRef }) {
 }
 
 export function DashboardPage() {
-  const { profile } = useProfile();
+  const { profile, isLoading: profileLoading } = useProfile();
   const { user } = useAuth();
+  const dashboardAbortRef = useRef(null);
+  const recsAbortRef = useRef(null);
   const track = user?.trackId;
 
   const [analytics,        setAnalytics]        = useState(null);
@@ -161,57 +163,142 @@ export function DashboardPage() {
   }, [progress]);
 
   // Fetch all dashboard data in parallel
-  const fetchDashboard = useCallback(async () => {
+  const loadRecommendations = useCallback((externalSignal) => {
+    recsAbortRef.current?.abort();
+    const controller = new AbortController();
+    recsAbortRef.current = controller;
+
+    const handleExternalAbort = () => controller.abort();
+    const validExternalSignal = typeof AbortSignal !== 'undefined' && externalSignal instanceof AbortSignal
+      ? externalSignal
+      : null;
+    if (validExternalSignal) {
+      if (validExternalSignal.aborted) {
+        controller.abort();
+      } else {
+        validExternalSignal.addEventListener('abort', handleExternalAbort, { once: true });
+      }
+    }
+
+    setRecsError(null);
+    setLoadingRecs(true);
+    return aiApi.getRecommendations({ signal: controller.signal })
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        setRecommendations(normalizeRecommendations(data?.recommendations));
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || err?.name === 'AbortError') return;
+        setRecsError(err.message || 'AI recommendations unavailable');
+      })
+      .finally(() => {
+        if (validExternalSignal) {
+          validExternalSignal.removeEventListener('abort', handleExternalAbort);
+        }
+        if (recsAbortRef.current === controller) {
+          recsAbortRef.current = null;
+        }
+        if (!controller.signal.aborted) {
+          setLoadingRecs(false);
+        }
+      });
+  }, []);
+
+  const fetchDashboard = useCallback(async (signalOrEvent) => {
+    const isSignal = typeof AbortSignal !== 'undefined' && signalOrEvent instanceof AbortSignal;
+    let activeSignal = isSignal ? signalOrEvent : null;
+    if (!activeSignal) {
+      dashboardAbortRef.current?.abort();
+      const controller = new AbortController();
+      dashboardAbortRef.current = controller;
+      activeSignal = controller.signal;
+    }
+
     setDashboardError(null);
     setAnalyticsError(null);
     setRecsError(null);
 
     // Analytics + progress
     Promise.all([
-      analyticsApi.getDashboard().catch((err) => { setAnalyticsError(err.message); return null; }),
+      analyticsApi.getDashboard().catch((err) => {
+        if (!activeSignal.aborted) setAnalyticsError(err.message);
+        return null;
+      }),
       analyticsApi.getProgress(14).catch(() => ({ progress: [] })),
     ]).then(([analyticsData, progressData]) => {
+      if (activeSignal.aborted) return;
       setAnalytics(analyticsData?.analytics || null);
       setProgress(progressData?.progress || []);
-    }).finally(() => setLoadingAnalytics(false));
+    }).finally(() => {
+      if (!activeSignal.aborted) setLoadingAnalytics(false);
+    });
 
     // Recent activities
     activitiesApi.getMyActivities({ limit: 3 }).then((data) => {
+      if (activeSignal.aborted) return;
       setRecentActivities(data?.activities || []);
-    }).catch((err) => setDashboardError(err.message || 'Failed to load recent activities')).finally(() => setLoadingActivities(false));
+    }).catch((err) => {
+      if (!activeSignal.aborted) setDashboardError(err.message || 'Failed to load recent activities');
+    }).finally(() => {
+      if (!activeSignal.aborted) setLoadingActivities(false);
+    });
 
     // Personalized placements
     placementsApi.getMyPlacements({ limit: 3 }).then((data) => {
+      if (activeSignal.aborted) return;
       setPlacements(data?.placements || []);
-    }).catch((err) => setDashboardError(err.message || 'Failed to load placements')).finally(() => setLoadingPlacements(false));
+    }).catch((err) => {
+      if (!activeSignal.aborted) setDashboardError(err.message || 'Failed to load placements');
+    }).finally(() => {
+      if (!activeSignal.aborted) setLoadingPlacements(false);
+    });
 
     // Upcoming events
     eventsApi.getMyEvents({ limit: 3, upcoming: 'true' }).then((data) => {
+      if (activeSignal.aborted) return;
       setEvents(data?.events || []);
-    }).catch((err) => setDashboardError(err.message || 'Failed to load events')).finally(() => setLoadingEvents(false));
+    }).catch((err) => {
+      if (!activeSignal.aborted) setDashboardError(err.message || 'Failed to load events');
+    }).finally(() => {
+      if (!activeSignal.aborted) setLoadingEvents(false);
+    });
 
     // AI Recommendations
-    aiApi.getRecommendations().then((data) => {
-      setRecommendations(normalizeRecommendations(data?.recommendations));
-    }).catch((err) => {
-      setRecsError(err.message || 'AI recommendations unavailable');
-    }).finally(() => setLoadingRecs(false));
+    loadRecommendations(activeSignal);
 
     // Targeted Announcements
     announcementsApi.getMyAnnouncements().then((data) => {
+      if (activeSignal.aborted) return;
       setAnnouncements(data?.announcements || []);
-    }).catch((err) => setDashboardError(err.message || 'Failed to load announcements')).finally(() => setLoadingAnns(false));
+    }).catch((err) => {
+      if (!activeSignal.aborted) setDashboardError(err.message || 'Failed to load announcements');
+    }).finally(() => {
+      if (!activeSignal.aborted) setLoadingAnns(false);
+    });
 
     // Support tickets
     ticketsApi.getMyTickets({ limit: 3 }).then((data) => {
+      if (activeSignal.aborted) return;
       setTickets(data?.tickets || []);
-    }).catch((err) => console.error('Failed to load support tickets', err)).finally(() => setLoadingTickets(false));
-  }, []);
+    }).catch((err) => {
+      if (!activeSignal.aborted) console.error('Failed to load support tickets', err);
+    }).finally(() => {
+      if (!activeSignal.aborted) setLoadingTickets(false);
+    });
+  }, [loadRecommendations]);
 
-  // Reactive Auto-Sync: Re-fetch dashboard data whenever profile updates in Context!
+  // Reactive Auto-Sync: Re-fetch dashboard data once profile hydration settles and on profile updates.
   useEffect(() => {
-    fetchDashboard();
-  }, [fetchDashboard, profile]);
+    if (profileLoading || (user && !profile)) return undefined;
+    const controller = new AbortController();
+    dashboardAbortRef.current?.abort();
+    dashboardAbortRef.current = controller;
+    fetchDashboard(controller.signal);
+    return () => {
+      controller.abort();
+      recsAbortRef.current?.abort();
+    };
+  }, [fetchDashboard, profile, profileLoading, user]);
 
   const nextActions = [
     { title: 'Upload activity proof', desc: 'Upload certificates or event photos while they are easy to find.', to: '/student/upload', icon: <UploadCloud size={18} /> },
@@ -498,7 +585,7 @@ export function DashboardPage() {
         title="AI Smart Suggestions"
         icon={Lightbulb}
         headerAction={recsError ? (
-          <button onClick={() => { setRecsError(null); setLoadingRecs(true); aiApi.getRecommendations().then((d) => setRecommendations(normalizeRecommendations(d?.recommendations))).catch((err) => setRecsError(err.message)).finally(() => setLoadingRecs(false)); }} className="flex items-center gap-1 text-xs text-blue-400">
+          <button onClick={() => loadRecommendations()} className="flex items-center gap-1 text-xs text-blue-400">
             <RefreshCw size={12} /> Retry
           </button>
         ) : null}
@@ -507,7 +594,7 @@ export function DashboardPage() {
           loading={loadingRecs}
           error={recsError}
           isEmpty={recommendations.length === 0}
-          onRetry={() => { setRecsError(null); setLoadingRecs(true); aiApi.getRecommendations().then((d) => setRecommendations(normalizeRecommendations(d?.recommendations))).catch((err) => setRecsError(err.message)).finally(() => setLoadingRecs(false)); }}
+          onRetry={() => loadRecommendations()}
           emptyIcon={Sparkles}
           emptyTitle="No AI suggestions available"
           emptyExplanation="Personalized AI recommendations require profile details and activities."

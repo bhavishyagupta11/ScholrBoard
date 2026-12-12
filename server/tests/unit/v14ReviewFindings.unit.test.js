@@ -39,6 +39,9 @@ import {
   isProfileFieldVerified,
   assertGithubSyncedProfile,
   assertDashboardRecommendationsResponse,
+  awaitResponseAcrossAction,
+  verifyDashboardRecommendationsUi,
+  openStagingUiSession,
 } from '../../../testing/scripts/verify-staging-acceptance.mjs';
 import { resetPassword } from '../../controllers/authController.js';
 import crypto from 'node:crypto';
@@ -1500,5 +1503,225 @@ describe('V14 Code-Review Findings A–H Verification', () => {
       }),
       /type=array\(0\)/
     );
+  });
+
+  it('verifyDashboardRecommendationsUi handles slow live responses, cached responses, API failures, navigation errors, and page closure without unhandled rejections', async () => {
+    const createFakePage = ({
+      cardVisible = false,
+      cardText = '',
+      priorityWaitReject = null,
+    } = {}) => {
+      const page = new EventEmitter();
+      let closed = false;
+      page.isClosed = () => closed;
+      page.url = () => 'https://scholr-board-staging.vercel.app/student';
+      page.close = async () => {
+        if (!closed) {
+          closed = true;
+          page.emit('close');
+        }
+      };
+      page._setCard = (visible, text) => {
+        cardVisible = visible;
+        cardText = text;
+      };
+      page.locator = () => ({
+        filter: () => ({
+          first: () => ({
+            isVisible: async () => cardVisible,
+            waitFor: async () => {
+              if (!cardVisible) throw new Error('card not visible');
+            },
+            innerText: async () => cardText,
+            getByText: () => ({
+              first: () => ({
+                waitFor: async () => {
+                  if (priorityWaitReject) throw priorityWaitReject;
+                  if (!/\b(HIGH|MEDIUM|LOW) PRIORITY\b/i.test(cardText)) {
+                    throw new Error('priority badge missing');
+                  }
+                },
+              }),
+            }),
+          }),
+        }),
+      });
+      return page;
+    };
+
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      // 1. Slow live response arriving AFTER triggerNavigationFn resolves
+      const slowPage = createFakePage();
+      const slowPromise = verifyDashboardRecommendationsUi(slowPage, async () => {
+        setTimeout(() => {
+          slowPage._setCard(true, 'AI Smart Suggestions\nHIGH PRIORITY\nBuild an end-to-end project.');
+          slowPage.emit('response', {
+            url: () => 'https://scholrboard-staging.onrender.com/api/ai/recommendations',
+            request: () => ({ method: () => 'GET' }),
+            status: () => 200,
+            headers: () => ({ 'rndr-id': 'rndr-slow-200' }),
+            json: async () => ({
+              success: true,
+              degraded: false,
+              recommendations: [{ text: 'Build an end-to-end project.', priority: 'high', category: 'career' }],
+            }),
+          });
+        }, 25);
+      }, { timeoutMs: 2000, uiTimeoutMs: 500 });
+      const slowOut = await slowPromise;
+      assert.deepEqual(slowOut, { source: 'api', count: 1, degraded: false, requestId: 'rndr-slow-200' });
+      assert.equal(slowPage.listenerCount('response'), 0);
+      assert.equal(slowPage.listenerCount('close'), 0);
+
+      // 2. Cached dashboard UI when allowCached=true vs strict allowCached=false
+      const cachedPage = createFakePage({
+        cardVisible: true,
+        cardText: 'AI Smart Suggestions\nMEDIUM PRIORITY\nCached recommendation card',
+      });
+      const cachedOut = await verifyDashboardRecommendationsUi(cachedPage, async () => {}, {
+        allowCached: true,
+        timeoutMs: 1000,
+        phaseLabel: 'cached_case',
+      });
+      assert.deepEqual(cachedOut, {
+        source: 'cache',
+        rendered: true,
+        count: null,
+        degraded: false,
+        requestId: 'cached',
+      });
+
+      await assert.rejects(
+        () => verifyDashboardRecommendationsUi(cachedPage, async () => {}, {
+          allowCached: false,
+          timeoutMs: 40,
+          phaseLabel: 'strict_no_cache_timeout',
+        }),
+        /Timed out after 40ms waiting for response in strict_no_cache_timeout/
+      );
+
+      const cachedErrorPage = createFakePage({
+        cardVisible: true,
+        cardText: 'AI Smart Suggestions\nAI recommendations unavailable',
+      });
+      await assert.rejects(
+        () => verifyDashboardRecommendationsUi(cachedErrorPage, async () => {}, {
+          allowCached: true,
+          timeoutMs: 300,
+          phaseLabel: 'cached_error_case',
+        }),
+        /rendered error state/
+      );
+
+      // 3. Navigation failure preserves original ERR_CONNECTION_RESET without masking via browser.close()
+      let launchCalls = 0;
+      const fakeChromium = {
+        launch: async () => {
+          launchCalls += 1;
+          return {
+            close: async () => {
+              throw new Error('simulated close error must not mask root cause');
+            },
+          };
+        },
+      };
+      const fakeNavPage = createFakePage();
+      await assert.rejects(
+        () => openStagingUiSession(
+          fakeChromium,
+          'https://scholr-board-staging.vercel.app',
+          'https://scholrboard-staging.onrender.com/api',
+          async () => {
+            await verifyDashboardRecommendationsUi(
+              fakeNavPage,
+              async () => {
+                throw new Error('page.goto: net::ERR_CONNECTION_RESET at https://scholr-board-staging.vercel.app/student');
+              },
+              { timeoutMs: 2000, phaseLabel: 'nav_reset_case' }
+            );
+          }
+        ),
+        (err) => /ERR_CONNECTION_RESET/.test(err.message) && !/Target page, context or browser has been closed/.test(err.message)
+      );
+      assert.ok(launchCalls >= 1);
+      assert.equal(fakeNavPage.listenerCount('response'), 0);
+
+      // 4. Browser/page closure mid-wait rejects explicitly and leaves zero listeners
+      const closingPage = createFakePage();
+      setTimeout(() => { closingPage.close(); }, 20);
+      await assert.rejects(
+        () => verifyDashboardRecommendationsUi(closingPage, async () => {}, {
+          timeoutMs: 2000,
+          phaseLabel: 'page_close_midwait',
+        }),
+        /Target page was closed during page_close_midwait/
+      );
+      assert.equal(closingPage.listenerCount('close'), 0);
+
+      // 5. Backend API HTTP 502 fails immediately with status & requestId
+      const apiFailPage = createFakePage();
+      await assert.rejects(
+        () => verifyDashboardRecommendationsUi(apiFailPage, async () => {
+          apiFailPage.emit('response', {
+            url: () => 'https://scholrboard-staging.onrender.com/api/ai/recommendations',
+            request: () => ({ method: () => 'GET' }),
+            status: () => 502,
+            headers: () => ({ 'rndr-id': 'rndr-recs-502' }),
+            json: async () => ({ success: false, message: 'Bad Gateway' }),
+          });
+        }, { timeoutMs: 1000 }),
+        /got HTTP 502.*rndr-recs-502/
+      );
+
+      // Flush microtask queue so any deferred unhandledRejection would surface before assertion
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(unhandled.length, 0, `Unexpected unhandledRejection(s): ${unhandled.map((e) => e?.message || e).join('; ')}`);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('getPersonalizedRecommendations degrades cleanly to DEFAULT_RECOMMENDATIONS within AI_RECOMMENDATIONS_TOTAL_BUDGET_MS on slow Gemini models', async () => {
+    const origProfileFindOne = Profile.findOne;
+    const origActivityFind = Activity.find;
+    const origMockAi = process.env.MOCK_AI;
+    const origBudget = process.env.AI_RECOMMENDATIONS_TOTAL_BUDGET_MS;
+    const origGeminiKey = process.env.GEMINI_API_KEY;
+    try {
+      process.env.MOCK_AI = 'false';
+      process.env.AI_RECOMMENDATIONS_TOTAL_BUDGET_MS = '35';
+      process.env.GEMINI_API_KEY = 'synthetic-budget-test-key';
+      Profile.findOne = () => ({ populate: async () => ({ skills: ['TypeScript'], careerTrack: 'SDE' }) });
+      Activity.find = () => ({ sort: () => ({ limit: () => ({ select: async () => [] }) }) });
+      setGeminiClientFactoryForTest(() => ({
+        getGenerativeModel: () => ({
+          generateContent: () => new Promise((_, reject) => {
+            setTimeout(() => reject(Object.assign(new Error('Gemini model overloaded'), { status: 503 })), 25);
+          }),
+        }),
+      }));
+
+      const res = makeRes();
+      await getPersonalizedRecommendations({ user: { _id: new mongoose.Types.ObjectId() } }, res);
+      assert.equal(res.out.statusCode, 200);
+      assert.equal(res.out.body?.success, true);
+      assert.equal(res.out.body?.degraded, true);
+      assert.ok(Array.isArray(res.out.body?.recommendations));
+      assert.ok(res.out.body.recommendations.length > 0);
+    } finally {
+      setGeminiClientFactoryForTest(null);
+      Profile.findOne = origProfileFindOne;
+      Activity.find = origActivityFind;
+      if (origMockAi === undefined) delete process.env.MOCK_AI;
+      else process.env.MOCK_AI = origMockAi;
+      if (origBudget === undefined) delete process.env.AI_RECOMMENDATIONS_TOTAL_BUDGET_MS;
+      else process.env.AI_RECOMMENDATIONS_TOTAL_BUDGET_MS = origBudget;
+      if (origGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = origGeminiKey;
+    }
   });
 });

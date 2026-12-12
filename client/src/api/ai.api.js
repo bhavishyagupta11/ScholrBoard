@@ -6,7 +6,7 @@ export const aiApi = {
     api.post('/ai/chat', { message, conversationId, type }, options),
 
   /** Get personalized recommendations */
-  getRecommendations: () => api.get('/ai/recommendations'),
+  getRecommendations: (options = {}) => api.get('/ai/recommendations', options),
 
   /** Generate a learning roadmap */
   generateRoadmap: (goal, timeframeWeeks = 12) =>
