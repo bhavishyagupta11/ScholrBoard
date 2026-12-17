@@ -32,7 +32,7 @@ export function LandingPage() {
   const { theme, toggleTheme } = useTheme();
   const { user, logout } = useAuth();
   
-  const role = user?.role || localStorage.getItem('role');
+  const role = user?.role || null;
 
   useEffect(() => scheduleIdlePrefetch(() => prefetchRoleRoutes('public')), []);
   

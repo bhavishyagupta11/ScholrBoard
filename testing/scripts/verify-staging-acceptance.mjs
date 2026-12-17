@@ -780,6 +780,214 @@ export async function navigateWithRetry(page, url, options = {}) {
   throw lastErr;
 }
 
+const DEFAULT_FORBIDDEN_ADMIN_TEXTS = [
+  'Admin Portal',
+  'Placement Readiness Matrix',
+  'Advisor Mapping & Workload',
+  'Overall System Analytics',
+];
+
+const FORBIDDEN_ADMIN_CHUNK_PATTERNS = ['/AdminLayout', '/AdminDashboard', '/AdminAdvisors', '/AdminAnalytics', '/AdminPlacementDashboard'];
+const EXACT_ADMIN_API_PATHS = new Set([
+  '/api/analytics/system',
+  '/api/analytics/placements',
+  '/api/tickets/all',
+  '/api/users/advisor/health',
+  '/api/od',
+  '/api/support/contact',
+]);
+
+/**
+ * Deterministically verifies that a role-protected route redirects away from a
+ * forbidden portal prefix, settles on an authorized route, suppresses protected
+ * chunks/APIs/DOM, and reports sanitized diagnostics on failure.
+ */
+export async function assertRoleRouteBlocked(page, targetUrl, options = {}) {
+  const {
+    phaseLabel = 'role_route_block',
+    expectedRole = 'faculty',
+    expectedFacultyLevel = null,
+    forbiddenPrefix = '/admin',
+    expectedSettledPrefix = '/faculty',
+    expectedHeading = null,
+    forbiddenTexts = DEFAULT_FORBIDDEN_ADMIN_TEXTS,
+    navMethod = 'goto',
+    apiBase = '',
+    onRetry = null,
+    timeoutMs = 20_000,
+    navigateFn = navigateWithRetry,
+  } = options;
+
+  const observedApiStatuses = [];
+  const observedForbiddenChunks = [];
+  let retryCount = 0;
+
+  const onRequest = (req) => {
+    const u = req.url();
+    if (forbiddenPrefix === '/admin' && FORBIDDEN_ADMIN_CHUNK_PATTERNS.some((p) => u.includes(p))) {
+      observedForbiddenChunks.push(u.split('/').pop() || u);
+    }
+  };
+  const onResponse = (res) => {
+    const u = res.url();
+    if (!apiBase || u.startsWith(apiBase)) {
+      let pathname = u;
+      try {
+        pathname = new URL(u).pathname;
+      } catch {
+        // leave relative path as-is
+      }
+      if (EXACT_ADMIN_API_PATHS.has(pathname)) {
+        observedApiStatuses.push(`${res.request().method()} ${pathname} -> HTTP ${res.status()}`);
+      }
+    }
+  };
+
+  page.on('request', onRequest);
+  page.on('response', onResponse);
+
+  let initialPathname = null;
+  let finalPathname = null;
+  let actualRoleState = null;
+  let visibleHeadings = [];
+
+  const readSanitizedRoleState = async () => {
+    if (typeof page.evaluate !== 'function') return null;
+    try {
+      return await page.evaluate(() => {
+        try {
+          const raw = localStorage.getItem('scholrboardUser');
+          const parsed = raw ? JSON.parse(raw) : null;
+          return {
+            role: parsed?.role || null,
+            facultyLevel: parsed?.facultyLevel || null,
+          };
+        } catch {
+          return { role: null, facultyLevel: null };
+        }
+      });
+    } catch {
+      return null;
+    }
+  };
+
+  const buildDiag = (reason) => {
+    const diag = {
+      phase: phaseLabel,
+      navMethod,
+      expectedRole,
+      ...(expectedFacultyLevel ? { expectedFacultyLevel } : {}),
+      actualRole: actualRoleState?.role || 'unknown',
+      ...(actualRoleState?.facultyLevel ? { actualFacultyLevel: actualRoleState.facultyLevel } : {}),
+      forbiddenPrefix,
+      expectedSettledPrefix,
+      initialPathname: initialPathname || 'unknown',
+      finalPathname: finalPathname || 'unknown',
+      visibleHeadings,
+      forbiddenChunks: observedForbiddenChunks,
+      apiStatuses: observedApiStatuses,
+      retryCount,
+    };
+    return `${reason} [diagnostics=${JSON.stringify(diag)}]`;
+  };
+
+  try {
+    if (navMethod === 'goto') {
+      await navigateFn(page, targetUrl, {
+        phaseLabel,
+        onRetry: (evt) => {
+          retryCount += 1;
+          if (typeof onRetry === 'function') onRetry(evt);
+        },
+      });
+    } else if (navMethod === 'reload') {
+      await page.reload({ waitUntil: 'domcontentloaded', timeout: timeoutMs });
+    } else if (navMethod === 'back') {
+      await page.goBack({ waitUntil: 'domcontentloaded', timeout: timeoutMs });
+    } else if (navMethod === 'forward') {
+      await page.goForward({ waitUntil: 'domcontentloaded', timeout: timeoutMs });
+    } else {
+      throw new Error(`Unsupported navMethod: ${navMethod}`);
+    }
+
+    try {
+      initialPathname = new URL(page.url()).pathname;
+    } catch {
+      initialPathname = String(page.url() || '');
+    }
+
+    const matchesSettledTarget = (pathname) => {
+      if (pathname.startsWith(forbiddenPrefix)) return false;
+      if (expectedSettledPrefix === '/') return pathname === '/' || pathname === '/landing';
+      return pathname.startsWith(expectedSettledPrefix);
+    };
+
+    try {
+      await page.waitForURL((u) => matchesSettledTarget(u.pathname), { timeout: timeoutMs });
+    } catch (waitErr) {
+      try {
+        finalPathname = new URL(page.url()).pathname;
+      } catch {
+        finalPathname = String(page.url() || '');
+      }
+      actualRoleState = await readSanitizedRoleState();
+      visibleHeadings = typeof page.locator === 'function'
+        ? await page.locator('h1, h2').allInnerTexts().catch(() => [])
+        : [];
+      throw new Error(buildDiag(`Route redirect from ${targetUrl} did not settle to ${expectedSettledPrefix}: ${waitErr?.message || waitErr}`), { cause: waitErr });
+    }
+
+    try {
+      finalPathname = new URL(page.url()).pathname;
+    } catch {
+      finalPathname = String(page.url() || '');
+    }
+
+    if (expectedHeading && typeof page.locator === 'function') {
+      await page.locator('h1', { hasText: expectedHeading }).waitFor({ state: 'visible', timeout: timeoutMs });
+    }
+
+    actualRoleState = await readSanitizedRoleState();
+    visibleHeadings = typeof page.locator === 'function'
+      ? await page.locator('h1, h2').allInnerTexts().catch(() => [])
+      : [];
+
+    if (!matchesSettledTarget(finalPathname)) {
+      throw new Error(buildDiag(`Role was not blocked from ${forbiddenPrefix} portal route`));
+    }
+
+    if (observedForbiddenChunks.length > 0 || (forbiddenPrefix === '/admin' && observedApiStatuses.some((s) => !s.includes('HTTP 403')))) {
+      throw new Error(buildDiag(`Protected ${forbiddenPrefix} chunk or unauthorized API call occurred during route protection`));
+    }
+
+    if (forbiddenTexts.length > 0 && typeof page.locator === 'function') {
+      const bodyText = await page.locator('body').innerText().catch(() => '');
+      const leakedText = forbiddenTexts.find((txt) => bodyText.includes(txt));
+      if (leakedText) {
+        throw new Error(buildDiag(`Forbidden portal text "${leakedText}" rendered after navigation to ${targetUrl}`));
+      }
+    }
+
+    return {
+      initialPathname,
+      finalPathname,
+      actualRole: actualRoleState?.role || null,
+      actualFacultyLevel: actualRoleState?.facultyLevel || null,
+      visibleHeadings,
+      apiStatuses: observedApiStatuses,
+      forbiddenChunks: observedForbiddenChunks,
+    };
+  } finally {
+    if (typeof page.off === 'function') {
+      page.off('request', onRequest);
+      page.off('response', onResponse);
+    } else if (typeof page.removeListener === 'function') {
+      page.removeListener('request', onRequest);
+      page.removeListener('response', onResponse);
+    }
+  }
+}
+
 export async function openStagingUiSession(chromium, frontendUrl, apiBase, runUiFlow, options = {}) {
   const {
     allowSessionRetry = true,
@@ -1171,9 +1379,20 @@ export async function runExtendedUiAcceptance({
     `QA_COORDINATOR_EMAIL did not resolve to facultyLevel=coordinator (got ${coordSession.user?.facultyLevel})`
   );
 
-  // Confirm coordinator is denied admin-only route
-  const coordAdminCheck = await apiCall(apiBase, '/tickets/all', { token: coordSession.token });
-  assertApiStatus(coordAdminCheck, 403, 'Coordinator RBAC admin boundary check failed');
+  // Confirm coordinator is denied admin-only API routes while retaining coordinator analytics access
+  for (const adminEndpoint of ['/tickets/all', '/analytics/system', '/analytics/placements', '/users/advisor/health', '/od', '/support/contact']) {
+    const rbacRes = await apiCall(apiBase, adminEndpoint, { token: coordSession.token });
+    assertApiStatus(rbacRes, 403, `Coordinator RBAC admin boundary check failed on GET ${adminEndpoint}`);
+  }
+  const gpaScaleBlocked = await apiCall(apiBase, `/profile/${studentSession.user._id}/gpa-scale`, {
+    method: 'PUT',
+    token: coordSession.token,
+    body: { gpaScale: 10 },
+  });
+  assertApiStatus(gpaScaleBlocked, 403, 'Coordinator RBAC admin boundary check failed on PUT /profile/:id/gpa-scale');
+  const coordAnalyticsOk = await apiCall(apiBase, '/analytics/coordinator', { token: coordSession.token });
+  assertApiStatus(coordAnalyticsOk, 200, 'Coordinator legitimate GET /analytics/coordinator check failed');
+  logStepPass('ext-rbac-api', 'Coordinator API boundary (admin-only routes HTTP 403; /analytics/coordinator HTTP 200) verified');
 
   try {
     const result = await openStagingUiSession(
@@ -1219,9 +1438,49 @@ export async function runExtendedUiAcceptance({
           await page.locator('h1', { hasText: 'On-Duty (OD) Approvals' }).waitFor({ state: 'visible', timeout: 15_000 });
           await page.getByText('Department oversight (assigned advisees editable)').waitFor({ state: 'visible', timeout: 10_000 });
 
-          await navigateWithRetry(page, `${frontendUrl}/admin`, { phaseLabel: 'ext_coordinator_admin_block', onRetry: onNavRetry });
-          assert(!new URL(page.url()).pathname.startsWith('/admin'), 'Coordinator was not blocked from /admin portal route');
-          logStepPass('ext-coordinator', 'Coordinator login, 0 advisor-only calls, OD routing, and RBAC boundary verified');
+          await assertRoleRouteBlocked(page, `${frontendUrl}/admin`, {
+            phaseLabel: 'ext_coordinator_admin_block',
+            expectedRole: 'faculty',
+            expectedFacultyLevel: 'coordinator',
+            forbiddenPrefix: '/admin',
+            expectedSettledPrefix: '/faculty',
+            expectedHeading: 'Department Coordinator Portal',
+            navMethod: 'goto',
+            apiBase,
+            onRetry: onNavRetry,
+          });
+          await assertRoleRouteBlocked(page, `${frontendUrl}/admin/advisors`, {
+            phaseLabel: 'ext_coordinator_admin_advisors_block',
+            expectedRole: 'faculty',
+            expectedFacultyLevel: 'coordinator',
+            forbiddenPrefix: '/admin',
+            expectedSettledPrefix: '/faculty',
+            expectedHeading: 'Department Coordinator Portal',
+            navMethod: 'goto',
+            apiBase,
+            onRetry: onNavRetry,
+          });
+          await assertRoleRouteBlocked(page, `${frontendUrl}/admin/advisors`, {
+            phaseLabel: 'ext_coordinator_admin_reload_block',
+            expectedRole: 'faculty',
+            expectedFacultyLevel: 'coordinator',
+            forbiddenPrefix: '/admin',
+            expectedSettledPrefix: '/faculty',
+            expectedHeading: 'Department Coordinator Portal',
+            navMethod: 'reload',
+            apiBase,
+          });
+          await assertRoleRouteBlocked(page, `${frontendUrl}/faculty/od-approvals`, {
+            phaseLabel: 'ext_coordinator_back_block',
+            expectedRole: 'faculty',
+            expectedFacultyLevel: 'coordinator',
+            forbiddenPrefix: '/admin',
+            expectedSettledPrefix: '/faculty',
+            expectedHeading: /Department Coordinator Portal|On-Duty \(OD\) Approvals/,
+            navMethod: 'back',
+            apiBase,
+          });
+          logStepPass('ext-coordinator', 'Coordinator login, 0 advisor-only calls, OD routing, /admin + /admin/advisors reload/back block & sanitized RBAC verified');
 
           // 2. AI Coach live Deloitte HCE + contextual multi-turn continuity
           await page.evaluate(() => localStorage.clear());
@@ -1242,9 +1501,13 @@ export async function runExtendedUiAcceptance({
           assert(chatTurn1Res.status() === 200, `AI Coach turn 1 returned HTTP ${chatTurn1Res.status()}`);
           const chatTurn1Json = await chatTurn1Res.json();
           assert(Boolean(chatTurn1Json.conversationId && chatTurn1Json.response), 'AI Coach turn 1 missing conversationId/response');
+          const turn1Words = String(chatTurn1Json.response).replace(/[*_#`>~|[\]()]+/g, ' ').replace(/\s+/g, ' ').trim().split(' ').slice(0, 4).join(' ');
+          if (turn1Words.length >= 4) {
+            await page.getByText(turn1Words).first().waitFor({ state: 'visible', timeout: 10_000 });
+          }
 
           const chatTurn2ReqP = page.waitForRequest((r) => r.url().includes('/api/ai/chat') && r.method() === 'POST', { timeout: 20_000 });
-          const chatTurn2ResP = page.waitForResponse((r) => r.url().includes('/api/ai/chat') && r.request().method() === 'POST', { timeout: 65_000 });
+          const chatTurn2ResP = page.waitForResponse((r) => r.url().includes('/api/ai/chat') && r.method() === 'POST', { timeout: 65_000 });
           await chatInput.fill('Based on that Deloitte role and my profile, what three topics should I revise this week?');
           await page.locator('form button[type="submit"]').click();
           const chatTurn2Req = await chatTurn2ReqP;
@@ -1252,6 +1515,12 @@ export async function runExtendedUiAcceptance({
           const turn2Body = chatTurn2Req.postDataJSON();
           assert(turn2Body?.conversationId === chatTurn1Json.conversationId, 'AI Coach turn 2 did not send preserved conversationId');
           assert(chatTurn2Res.status() === 200, `AI Coach turn 2 returned HTTP ${chatTurn2Res.status()}`);
+          const chatTurn2Json = await chatTurn2Res.json();
+          assert(Boolean(chatTurn2Json.response), 'AI Coach turn 2 missing response');
+          const turn2Words = String(chatTurn2Json.response).replace(/[*_#`>~|[\]()]+/g, ' ').replace(/\s+/g, ' ').trim().split(' ').slice(0, 4).join(' ');
+          if (turn2Words.length >= 4) {
+            await page.getByText(turn2Words).first().waitFor({ state: 'visible', timeout: 10_000 });
+          }
           logStepPass('ext-ai-coach', 'AI Coach Deloitte HCE + multi-turn contextual follow-up verified on staging');
 
           // 3. Resume upload, replacement, version switching & withdrawal cleanup (410)

@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { loginViaUI, loadTestUsers } from '../helpers/auth.js';
-import { createHiddenInputParser, consumeHiddenInputChunk, extractResetToken, verifyDashboardRecommendationsUi, navigateWithRetry } from '../scripts/verify-staging-acceptance.mjs';
+import { createHiddenInputParser, consumeHiddenInputChunk, extractResetToken, verifyDashboardRecommendationsUi, navigateWithRetry, assertRoleRouteBlocked } from '../scripts/verify-staging-acceptance.mjs';
 
 const API_BASE = process.env.E2E_API_URL || 'http://localhost:5000/api';
 
@@ -456,9 +456,185 @@ test.describe('V14 Navigation Responsiveness, Fault Isolation & Developer Sync R
     });
     expect(forbiddenReview.status()).toBe(403);
 
-    // Admin portal stays blocked for coordinators
-    await page.goto('/admin');
-    await expect(page).not.toHaveURL(/\/admin$/);
+    // Admin portal stays blocked across direct nav, admin subroutes, reload, and back/forward history
+    await assertRoleRouteBlocked(page, '/admin', {
+      phaseLabel: 'e2e_coord_admin_block',
+      expectedRole: 'faculty',
+      expectedFacultyLevel: 'coordinator',
+      forbiddenPrefix: '/admin',
+      expectedSettledPrefix: '/faculty',
+      expectedHeading: 'Department Coordinator Portal',
+      navMethod: 'goto',
+      apiBase: API_BASE,
+    });
+    await assertRoleRouteBlocked(page, '/admin/advisors', {
+      phaseLabel: 'e2e_coord_admin_advisors_block',
+      expectedRole: 'faculty',
+      expectedFacultyLevel: 'coordinator',
+      forbiddenPrefix: '/admin',
+      expectedSettledPrefix: '/faculty',
+      expectedHeading: 'Department Coordinator Portal',
+      navMethod: 'goto',
+      apiBase: API_BASE,
+    });
+    await assertRoleRouteBlocked(page, '/admin/advisors', {
+      phaseLabel: 'e2e_coord_reload_block',
+      expectedRole: 'faculty',
+      expectedFacultyLevel: 'coordinator',
+      forbiddenPrefix: '/admin',
+      expectedSettledPrefix: '/faculty',
+      expectedHeading: 'Department Coordinator Portal',
+      navMethod: 'reload',
+      apiBase: API_BASE,
+    });
+    await assertRoleRouteBlocked(page, '/faculty/od-approvals', {
+      phaseLabel: 'e2e_coord_back_block',
+      expectedRole: 'faculty',
+      expectedFacultyLevel: 'coordinator',
+      forbiddenPrefix: '/admin',
+      expectedSettledPrefix: '/faculty',
+      expectedHeading: /Department Coordinator Portal|On-Duty \(OD\) Approvals/,
+      navMethod: 'back',
+      apiBase: API_BASE,
+    });
+    await assertRoleRouteBlocked(page, '/faculty', {
+      phaseLabel: 'e2e_coord_forward_block',
+      expectedRole: 'faculty',
+      expectedFacultyLevel: 'coordinator',
+      forbiddenPrefix: '/admin',
+      expectedSettledPrefix: '/faculty',
+      expectedHeading: /Department Coordinator Portal|On-Duty \(OD\) Approvals/,
+      navMethod: 'forward',
+      apiBase: API_BASE,
+    });
+  });
+
+  test('All-role isolation prevents stale admin flash during auth loading and covers direct navigation, refresh, session restore, back/forward, and role switching', async ({ page }) => {
+    const pageErrors = [];
+    page.on('pageerror', (e) => pageErrors.push(e.message));
+
+    // 1. Coordinator with tampered admin cache + delayed /auth/me must NEVER render Admin UI even briefly
+    await loginViaUI(page, 'coordinator');
+    await expect(page.locator('h1', { hasText: 'Department Coordinator Portal' })).toBeVisible();
+
+    await page.evaluate(() => {
+      localStorage.setItem('scholrboardUser', JSON.stringify({ _id: 'stale-admin', role: 'admin', name: 'Stale' }));
+      localStorage.setItem('role', 'admin');
+    });
+
+    const forbiddenAdminRequests = [];
+    const forbiddenAdminChunks = [];
+    let duringAuthBodyText = '';
+    let authMeReleased = false;
+    page.on('request', (req) => {
+      const u = req.url();
+      if (u.includes('/api/analytics/system') || u.includes('/api/tickets/all') || u.includes('/api/users/advisor/health')) {
+        forbiddenAdminRequests.push(u);
+      }
+      if (u.includes('AdminLayout') || u.includes('AdminDashboard')) {
+        forbiddenAdminChunks.push(u);
+      }
+    });
+
+    await page.route('**/api/auth/me', async (route) => {
+      duringAuthBodyText = await page.locator('body').innerText().catch(() => '');
+      await new Promise((r) => setTimeout(r, 900));
+      authMeReleased = true;
+      await route.continue();
+    });
+
+    await page.goto('/admin', { waitUntil: 'domcontentloaded' });
+    await page.waitForTimeout(250);
+    const immediateSnap = await page.locator('body').innerText().catch(() => '');
+    expect(duringAuthBodyText).not.toContain('Admin Dashboard');
+    expect(immediateSnap).not.toContain('Admin Dashboard');
+    expect(immediateSnap).not.toContain('Admin Portal');
+
+    await page.waitForURL((u) => u.pathname.startsWith('/faculty'), { timeout: 15_000 });
+    expect(authMeReleased).toBe(true);
+    await expect(page.locator('h1', { hasText: 'Department Coordinator Portal' })).toBeVisible();
+    expect(forbiddenAdminRequests).toEqual([]);
+    expect(forbiddenAdminChunks).toEqual([]);
+    await page.unroute('**/api/auth/me');
+
+    // 2. Session restoration with token only (scholrboardUser cleared) on /admin settles to /faculty
+    await page.evaluate(() => {
+      localStorage.removeItem('scholrboardUser');
+      localStorage.removeItem('role');
+      localStorage.removeItem('isAuthenticated');
+    });
+    await assertRoleRouteBlocked(page, '/admin', {
+      phaseLabel: 'e2e_coord_token_only_restore',
+      expectedRole: 'faculty',
+      expectedFacultyLevel: 'coordinator',
+      forbiddenPrefix: '/admin',
+      expectedSettledPrefix: '/faculty',
+      expectedHeading: 'Department Coordinator Portal',
+      navMethod: 'goto',
+      apiBase: API_BASE,
+    });
+
+    // 3. Regular advisor (faculty) isolation + refresh
+    await page.evaluate(() => localStorage.clear());
+    await loginViaUI(page, 'faculty');
+    await expect(page.locator('h1', { hasText: 'Faculty Dashboard' })).toBeVisible();
+    await assertRoleRouteBlocked(page, '/admin', {
+      phaseLabel: 'e2e_advisor_admin_block',
+      expectedRole: 'faculty',
+      forbiddenPrefix: '/admin',
+      expectedSettledPrefix: '/faculty',
+      expectedHeading: 'Faculty Dashboard',
+      navMethod: 'goto',
+      apiBase: API_BASE,
+    });
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await expect(page.locator('h1', { hasText: 'Faculty Dashboard' })).toBeVisible();
+
+    // 4. Student isolation across /admin and /faculty
+    await page.evaluate(() => localStorage.clear());
+    await loginViaUI(page, 'student');
+    await expect(page.getByText('AI Smart Suggestions').first()).toBeVisible();
+    await assertRoleRouteBlocked(page, '/admin', {
+      phaseLabel: 'e2e_student_admin_block',
+      expectedRole: 'student',
+      forbiddenPrefix: '/admin',
+      expectedSettledPrefix: '/student/dashboard',
+      expectedHeading: /Good (morning|afternoon|evening)/i,
+      navMethod: 'goto',
+      apiBase: API_BASE,
+    });
+    await assertRoleRouteBlocked(page, '/faculty', {
+      phaseLabel: 'e2e_student_faculty_block',
+      expectedRole: 'student',
+      forbiddenPrefix: '/faculty',
+      expectedSettledPrefix: '/student/dashboard',
+      expectedHeading: /Good (morning|afternoon|evening)/i,
+      forbiddenTexts: ['Department Coordinator Portal', 'Faculty Dashboard'],
+      navMethod: 'goto',
+      apiBase: API_BASE,
+    });
+
+    // 5. Role switching Student -> Faculty -> Admin on login tabs & admin authorization + /faculty block
+    await page.evaluate(() => localStorage.clear());
+    await page.goto('/login/student');
+    await page.locator('.auth-overlay-dialog a[href="/login/faculty"]').click();
+    await expect(page).toHaveURL(/\/login\/faculty/);
+    await page.locator('.auth-overlay-dialog a[href="/login/admin"]').click();
+    await expect(page).toHaveURL(/\/login\/admin/);
+
+    await loginViaUI(page, 'admin');
+    await expect(page.locator('h1', { hasText: 'Admin Dashboard' })).toBeVisible();
+    await assertRoleRouteBlocked(page, '/faculty', {
+      phaseLabel: 'e2e_admin_faculty_block',
+      expectedRole: 'admin',
+      forbiddenPrefix: '/faculty',
+      expectedSettledPrefix: '/admin',
+      expectedHeading: 'Admin Dashboard',
+      forbiddenTexts: ['Department Coordinator Portal', 'Faculty Dashboard'],
+      navMethod: 'goto',
+      apiBase: API_BASE,
+    });
+    expect(pageErrors).toEqual([]);
   });
 
   test('AI Coach handles Deloitte HCE prompt, contextual follow-up with preserved conversationId, and retry on transient failure', async ({ page }) => {

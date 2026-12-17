@@ -10,6 +10,7 @@
 import { useState, useEffect, createContext, useContext } from 'react';
 import authApi from '../api/auth.api.js';
 import { clearToken, getToken } from '../api/index.js';
+import { getSafeInitialAuthState, getValidatedCachedUser } from '../utils/authSession.js';
 
 const AuthContext = createContext(undefined);
 
@@ -57,9 +58,9 @@ const clearUserCache = () => {
 // ─── Provider ─────────────────────────────────────────────────────────────────
 
 export function AuthProvider({ children }) {
-  const [user, setUser]             = useState(() => (getToken() ? getCachedUser() : null));
-  const [loading, setLoading]       = useState(() => Boolean(getToken()));
-  const [role, setRole] = useState(localStorage.getItem('role') || null);
+  const [initialAuthState] = useState(() => getSafeInitialAuthState(getToken, getCachedUser, clearUserCache));
+  const [user, setUser]             = useState(() => initialAuthState.user);
+  const [loading, setLoading]       = useState(() => initialAuthState.loading);
   const [error, setError]           = useState(null);
   const [resilientMode, setResilientMode] = useState(false);
 
@@ -83,13 +84,15 @@ export function AuthProvider({ children }) {
         const cachedUser = getCachedUser();
         
         console.log('[AuthContext] Storage event detected. Syncing auth state.');
-        if (!token || !cachedUser) {
-          console.warn('[AuthContext] Token or user cache cleared in another tab. Logging out.');
+        const validated = getValidatedCachedUser(token, cachedUser);
+        if (!validated.tokenValid) {
+          console.warn('[AuthContext] Token or user cache cleared/invalidated in another tab. Logging out.');
+          clearUserCache();
           setUser(null);
           setResilientMode(false);
         } else {
           console.log('[AuthContext] Active session detected in another tab. Syncing user.');
-          setUser(cachedUser);
+          setUser(validated.user);
         }
       }
     };
@@ -249,10 +252,11 @@ export function AuthProvider({ children }) {
         } else {
           console.warn('[AuthContext] Initial check failed due to infrastructure issue. Entering resilient mode with cached user.', err);
           setResilientMode(true);
-          const cached = getCachedUser();
-          if (cached) {
-            setUser(cached);
+          const validated = getValidatedCachedUser(getToken(), getCachedUser());
+          if (validated.tokenValid && validated.user) {
+            setUser(validated.user);
           } else {
+            if (!validated.tokenValid) clearUserCache();
             setUser(null);
           }
         }

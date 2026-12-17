@@ -44,7 +44,13 @@ import {
   openStagingUiSession,
   matchTransientNavError,
   navigateWithRetry,
+  assertRoleRouteBlocked,
 } from '../../../testing/scripts/verify-staging-acceptance.mjs';
+import {
+  parseJwtPayload,
+  getValidatedCachedUser,
+  getSafeInitialAuthState,
+} from '../../../client/src/utils/authSession.js';
 import { resetPassword } from '../../controllers/authController.js';
 import crypto from 'node:crypto';
 import { resolveSyncErrorStatus } from '../../controllers/developerSyncController.js';
@@ -1901,5 +1907,129 @@ describe('V14 Code-Review Findings A–H Verification', () => {
     assert.equal(uploadCtrl.includes("res.status(410).send('Document withdrawn')"), true);
     assert.equal(vercelCfg.git?.deploymentEnabled?.main, false);
     assert.equal(vercelCfg.git?.deploymentEnabled?.['release/v14-stabilization'], false);
+  });
+
+  it('authSession rejects mismatched/expired cached role claims and prevents unauthorized portal flash', () => {
+    const mkToken = (payloadObj) => {
+      const h = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+      const p = Buffer.from(JSON.stringify(payloadObj)).toString('base64url');
+      return `${h}.${p}.fakesig`;
+    };
+    const futureExp = Math.floor(Date.now() / 1000) + 3600;
+    const coordToken = mkToken({ userId: 'u_coord_1', role: 'faculty', facultyLevel: 'coordinator', exp: futureExp });
+    const expiredToken = mkToken({ userId: 'u_coord_1', role: 'admin', exp: Math.floor(Date.now() / 1000) - 60 });
+
+    assert.equal(parseJwtPayload(coordToken)?.role, 'faculty');
+    assert.equal(parseJwtPayload('not-a-jwt'), null);
+
+    // Matching valid cache stays fast
+    const okState = getValidatedCachedUser(coordToken, { _id: 'u_coord_1', role: 'faculty', facultyLevel: 'coordinator' });
+    assert.equal(okState.tokenValid, true);
+    assert.equal(okState.user?.role, 'faculty');
+
+    // Stale or tampered admin cache alongside faculty JWT MUST drop cached user until /auth/me resolves
+    const tampered = getValidatedCachedUser(coordToken, { _id: 'u_coord_1', role: 'admin' });
+    assert.equal(tampered.tokenValid, true);
+    assert.equal(tampered.user, null);
+    assert.equal(tampered.reason, 'role_mismatch');
+
+    // Expired token clears stale cache synchronously
+    let cleared = false;
+    const expiredInit = getSafeInitialAuthState(
+      () => expiredToken,
+      () => ({ _id: 'u_coord_1', role: 'admin' }),
+      () => { cleared = true; }
+    );
+    assert.equal(cleared, true);
+    assert.equal(expiredInit.user, null);
+    assert.equal(expiredInit.loading, false);
+  });
+
+  it('assertRoleRouteBlocked waits for async redirect settlement and emits sanitized diagnostics on failure', async () => {
+    const createMockPage = (redirectDelayMs, leakedTexts = []) => {
+      const listeners = { request: [], response: [] };
+      let currentUrl = 'https://scholr-board-staging.vercel.app/faculty';
+      return {
+        on: (evt, fn) => listeners[evt]?.push(fn),
+        off: (evt, fn) => {
+          listeners[evt] = (listeners[evt] || []).filter((f) => f !== fn);
+        },
+        url: () => currentUrl,
+        goto: async (url) => {
+          currentUrl = url;
+          if (redirectDelayMs !== null) {
+            setTimeout(() => {
+              currentUrl = 'https://scholr-board-staging.vercel.app/faculty';
+            }, redirectDelayMs);
+          }
+          return { status: () => 200 };
+        },
+        waitForURL: async (predicate, { timeout = 2000 } = {}) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (predicate(new URL(currentUrl))) return;
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          throw new Error(`waitForURL timeout at ${currentUrl}`);
+        },
+        locator: () => ({
+          waitFor: async () => {},
+          allInnerTexts: async () => (currentUrl.endsWith('/admin') ? ['Admin Dashboard'] : ['Department Coordinator Portal']),
+          innerText: async () => leakedTexts.join(' '),
+        }),
+        evaluate: async () => ({ role: 'faculty', facultyLevel: 'coordinator' }),
+      };
+    };
+
+    // Async redirect after domcontentloaded (120ms later) must PASS cleanly
+    const asyncRedirectPage = createMockPage(120);
+    const settled = await assertRoleRouteBlocked(asyncRedirectPage, 'https://scholr-board-staging.vercel.app/admin', {
+      phaseLabel: 'unit_async_redirect',
+      expectedRole: 'faculty',
+      expectedFacultyLevel: 'coordinator',
+      forbiddenPrefix: '/admin',
+      expectedSettledPrefix: '/faculty',
+      expectedHeading: 'Department Coordinator Portal',
+      timeoutMs: 1000,
+    });
+    assert.equal(settled.initialPathname, '/admin');
+    assert.equal(settled.finalPathname, '/faculty');
+
+    // Never redirecting away from /admin must fail with sanitized role & path diagnostics (no secrets)
+    const stuckAdminPage = createMockPage(null);
+    await assert.rejects(
+      () => assertRoleRouteBlocked(stuckAdminPage, 'https://scholr-board-staging.vercel.app/admin', {
+        phaseLabel: 'unit_stuck_admin',
+        expectedRole: 'faculty',
+        expectedFacultyLevel: 'coordinator',
+        forbiddenPrefix: '/admin',
+        expectedSettledPrefix: '/faculty',
+        expectedHeading: 'Department Coordinator Portal',
+        timeoutMs: 120,
+      }),
+      (err) => {
+        assert.match(err.message, /did not settle to \/faculty/);
+        assert.match(err.message, /"expectedRole":"faculty"/);
+        assert.match(err.message, /"actualRole":"faculty"/);
+        assert.match(err.message, /"finalPathname":"\/admin"/);
+        assert.doesNotMatch(err.message, /Bearer|password|token/i);
+        return true;
+      }
+    );
+
+    // Leaked forbidden text on settled page must also reject cleanly
+    const leakedDomPage = createMockPage(20, ['Admin Portal']);
+    await assert.rejects(
+      () => assertRoleRouteBlocked(leakedDomPage, 'https://scholr-board-staging.vercel.app/admin', {
+        phaseLabel: 'unit_leaked_dom',
+        expectedRole: 'faculty',
+        expectedFacultyLevel: 'coordinator',
+        forbiddenPrefix: '/admin',
+        expectedSettledPrefix: '/faculty',
+        expectedHeading: 'Department Coordinator Portal',
+        timeoutMs: 500,
+      }),
+      /Forbidden portal text "Admin Portal"/
+    );
   });
 });
