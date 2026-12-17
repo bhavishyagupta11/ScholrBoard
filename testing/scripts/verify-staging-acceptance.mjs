@@ -715,24 +715,48 @@ const TRANSIENT_NAV_ERROR_CODES = [
   'ERR_CONNECTION_RESET',
   'ERR_CONNECTION_ABORTED',
   'ERR_TIMED_OUT',
+  'ERR_CONNECTION_TIMED_OUT',
+  'ERR_SOCKET_NOT_CONNECTED',
+  'ERR_QUIC_PROTOCOL_ERROR',
   'ERR_NAME_NOT_RESOLVED',
   'ERR_ADDRESS_UNREACHABLE',
 ];
 
+export function sanitizeDiagnosticUrl(rawUrl) {
+  if (!rawUrl) return '(unknown)';
+  try {
+    const parsed = new URL(String(rawUrl));
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return `${parsed.protocol}...`;
+    }
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return String(rawUrl).split('?')[0].split('#')[0].slice(0, 120);
+  }
+}
+
 export function matchTransientNavError(err) {
   const msg = String(err?.message || err || '');
-  return TRANSIENT_NAV_ERROR_CODES.find((code) => msg.includes(code)) || null;
+  const matchedCode = TRANSIENT_NAV_ERROR_CODES.find((code) => msg.includes(code));
+  if (matchedCode) return matchedCode;
+  if (/HTTP_5XX_GATEWAY/i.test(msg)) return 'HTTP_5XX_GATEWAY';
+  if (/page\.goto:\s*Timeout \d+ms exceeded/i.test(msg)) return 'NAV_TIMEOUT';
+  if (err?.isReadOnlyNavigationError && (err?.name === 'TimeoutError' || /\bTimeout \d+ms exceeded\b/i.test(msg))) {
+    return 'NAV_TIMEOUT';
+  }
+  return null;
 }
 
 /**
  * Bounded retry strictly for idempotent browser GET navigations (page.goto).
- * Never retry non-idempotent form submissions or write API calls blindly.
+ * Captures sanitized per-attempt resource diagnostics and separates GET loading
+ * from React hydration/readiness assertions. Never retries state-changing calls.
  */
 export async function navigateWithRetry(page, url, options = {}) {
   const {
     waitUntil = 'domcontentloaded',
     timeout = 25_000,
-    maxAttempts = 3,
+    maxAttempts = 2,
     baseDelayMs = 1_000,
     phaseLabel = 'page_goto',
     onRetry = null,
@@ -741,43 +765,193 @@ export async function navigateWithRetry(page, url, options = {}) {
 
   const sleep = waitFn || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   const retryTrail = [];
+  const safeUrl = sanitizeDiagnosticUrl(url);
   let lastErr = null;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     if (!page || page.isClosed?.()) {
-      throw new Error(`Navigation aborted in ${phaseLabel}: target page was closed before visiting ${url}`);
+      throw new Error(`Navigation aborted in ${phaseLabel}: target page was closed before visiting ${safeUrl}`);
     }
+
+    const attemptStart = Date.now();
+    const inFlight = new Map();
+    const failedRequests = [];
+    const httpErrors = [];
+    const pageErrors = [];
+    let domLoadedMs = null;
+
+    const onRequest = (req) => {
+      if (inFlight.size < 40) {
+        inFlight.set(req, {
+          type: typeof req.resourceType === 'function' ? req.resourceType() : 'other',
+          target: sanitizeDiagnosticUrl(typeof req.url === 'function' ? req.url() : ''),
+          startedAt: Date.now(),
+        });
+      }
+    };
+    const onRequestFinished = (req) => {
+      inFlight.delete(req);
+    };
+    const onRequestFailed = (req) => {
+      inFlight.delete(req);
+      if (failedRequests.length < 8) {
+        const failure = typeof req.failure === 'function' ? req.failure() : null;
+        failedRequests.push({
+          type: typeof req.resourceType === 'function' ? req.resourceType() : 'other',
+          target: sanitizeDiagnosticUrl(typeof req.url === 'function' ? req.url() : ''),
+          err: sanitizeSecretError(failure?.errorText || 'failed'),
+        });
+      }
+    };
+    const onResponse = (res) => {
+      const status = typeof res.status === 'function' ? res.status() : res.status;
+      if (typeof status === 'number' && status >= 400 && httpErrors.length < 8) {
+        httpErrors.push({
+          status,
+          target: sanitizeDiagnosticUrl(typeof res.url === 'function' ? res.url() : ''),
+        });
+      }
+    };
+    const onPageError = (pageErr) => {
+      if (pageErrors.length < 5) {
+        pageErrors.push(sanitizeSecretError(pageErr?.message || String(pageErr))?.slice(0, 140) || 'pageerror');
+      }
+    };
+    const onDomLoaded = () => {
+      if (domLoadedMs === null) domLoadedMs = Date.now() - attemptStart;
+    };
+
+    addSafeListener(page, 'request', onRequest);
+    addSafeListener(page, 'requestfinished', onRequestFinished);
+    addSafeListener(page, 'requestfailed', onRequestFailed);
+    addSafeListener(page, 'response', onResponse);
+    addSafeListener(page, 'pageerror', onPageError);
+    addSafeListener(page, 'domcontentloaded', onDomLoaded);
+
+    let navResp = null;
+    let attemptErr = null;
     try {
-      return await page.goto(url, { waitUntil, timeout });
+      navResp = await page.goto(url, { waitUntil, timeout });
+      const docStatus = typeof navResp?.status === 'function' ? navResp.status() : navResp?.status ?? null;
+      if (typeof docStatus === 'number' && docStatus >= 502 && docStatus <= 504) {
+        attemptErr = new Error(`HTTP_5XX_GATEWAY: ${safeUrl} returned HTTP ${docStatus}`);
+      } else {
+        return navResp;
+      }
     } catch (err) {
-      lastErr = err;
-      const code = matchTransientNavError(err);
-      const rawMsg = err?.message || String(err);
-      retryTrail.push({ attempt, code: code || 'NON_TRANSIENT', message: rawMsg });
+      attemptErr = err;
+    } finally {
+      removeSafeListener(page, 'request', onRequest);
+      removeSafeListener(page, 'requestfinished', onRequestFinished);
+      removeSafeListener(page, 'requestfailed', onRequestFailed);
+      removeSafeListener(page, 'response', onResponse);
+      removeSafeListener(page, 'pageerror', onPageError);
+      removeSafeListener(page, 'domcontentloaded', onDomLoaded);
+    }
 
-      if (!code || attempt >= maxAttempts) {
-        const prefix = retryTrail.length > 1
-          ? `Navigation failed after ${attempt} attempts in ${phaseLabel} (${retryTrail.map((r) => `#${r.attempt}:${r.code}`).join(', ')}): `
-          : '';
-        const finalErr = new Error(`${prefix}${rawMsg}`, { cause: err });
-        finalErr.retryTrail = retryTrail;
-        throw finalErr;
-      }
+    lastErr = attemptErr;
+    if (lastErr && typeof lastErr === 'object') {
+      lastErr.isReadOnlyNavigationError = true;
+    }
+    const now = Date.now();
+    const currentPathname = typeof page.url === 'function' ? sanitizeDiagnosticUrl(page.url()) : '(unknown)';
+    const diag = {
+      elapsedMs: now - attemptStart,
+      domLoadedMs,
+      pendingCount: inFlight.size,
+      pendingSample: Array.from(inFlight.values())
+        .slice(0, 5)
+        .map((p) => `${p.type}:${p.target}(${now - p.startedAt}ms)`),
+      failedRequests,
+      httpErrors,
+      pageErrors,
+      currentPathname,
+    };
 
-      const delayMs = baseDelayMs * attempt;
-      const event = { attempt, maxAttempts, delayMs, code, url, phaseLabel, message: rawMsg };
-      console.warn(`[RETRY ${phaseLabel}] Transient ${code} on ${url} (attempt ${attempt}/${maxAttempts}; retrying in ${delayMs}ms): ${rawMsg}`);
-      if (typeof onRetry === 'function') onRetry(event);
+    const code = matchTransientNavError(lastErr);
+    const rawMsg = sanitizeSecretError(lastErr?.message || String(lastErr)) || 'Navigation failed';
+    retryTrail.push({ attempt, code: code || 'NON_TRANSIENT', message: rawMsg, diag });
 
-      await sleep(delayMs);
-      if (page.isClosed?.()) {
-        const closedErr = new Error(`Target page closed during backoff after ${code} in ${phaseLabel} on ${url}`, { cause: err });
-        closedErr.retryTrail = retryTrail;
-        throw closedErr;
-      }
+    if (!code || attempt >= maxAttempts) {
+      const prefix = retryTrail.length > 1
+        ? `Navigation failed after ${attempt} attempts in ${phaseLabel} (${retryTrail.map((r) => `#${r.attempt}:${r.code}`).join(', ')}): `
+        : '';
+      const finalErr = new Error(`${prefix}${rawMsg} [navDiag=${JSON.stringify(diag)}]`, { cause: lastErr });
+      finalErr.retryTrail = retryTrail;
+      finalErr.navDiagnostics = diag;
+      finalErr.isReadOnlyNavigationError = true;
+      throw finalErr;
+    }
+
+    const delayMs = baseDelayMs * attempt;
+    const event = { attempt, maxAttempts, delayMs, code, url: safeUrl, phaseLabel, message: rawMsg, diag };
+    console.warn(`[RETRY ${phaseLabel}] Transient ${code} on ${safeUrl} (attempt ${attempt}/${maxAttempts}; retrying in ${delayMs}ms) [navDiag=${JSON.stringify(diag)}]: ${rawMsg}`);
+    if (typeof onRetry === 'function') onRetry(event);
+
+    await sleep(delayMs);
+    if (page.isClosed?.()) {
+      const closedErr = new Error(`Target page closed during backoff after ${code} in ${phaseLabel} on ${safeUrl} [navDiag=${JSON.stringify(diag)}]`, { cause: lastErr });
+      closedErr.retryTrail = retryTrail;
+      closedErr.navDiagnostics = diag;
+      closedErr.isReadOnlyNavigationError = true;
+      throw closedErr;
     }
   }
   throw lastErr;
+}
+
+/**
+ * Verifies post-navigation React hydration and portal login form readiness
+ * separately from document navigation, with sanitized diagnostics on failure.
+ */
+export async function waitForPortalLoginReady(page, role, options = {}) {
+  const {
+    timeoutMs = 15_000,
+    phaseLabel = `login_${role}_ready`,
+  } = options;
+
+  const expectedPathname = `/login/${role}`;
+  const emailSel = `#${role}-login-email`;
+  const passwordSel = `#${role}-login-password`;
+
+  const buildDiag = async () => {
+    const pathname = typeof page.url === 'function' ? sanitizeDiagnosticUrl(page.url()) : '(unknown)';
+    const headings = typeof page.locator === 'function'
+      ? await page.locator('h1, h2').allInnerTexts().catch(() => [])
+      : [];
+    const errorBoundaryCount = typeof page.getByTestId === 'function'
+      ? await page.getByTestId('route-error-fallback').count().catch(() => 0)
+      : 0;
+    return { phase: phaseLabel, role, pathname, headings, errorBoundaryCount };
+  };
+
+  try {
+    if (typeof page.waitForURL === 'function') {
+      await page.waitForURL((u) => u.pathname === expectedPathname, { timeout: timeoutMs });
+    }
+    const boundary = typeof page.getByTestId === 'function' ? page.getByTestId('route-error-fallback') : null;
+    if (boundary && (await boundary.count().catch(() => 0)) > 0) {
+      throw new Error('RouteErrorBoundary rendered fallback UI instead of login form');
+    }
+    const heading = page.locator('.auth-overlay-title');
+    if (typeof heading?.waitFor === 'function') {
+      await heading.waitFor({ state: 'visible', timeout: timeoutMs });
+      const titleText = await heading.innerText().catch(() => '');
+      assert(
+        new RegExp(`^${role}\\s+access$`, 'i').test(titleText.trim()),
+        `Expected portal title "${role} access", got ${JSON.stringify(titleText)}`
+      );
+    }
+    await page.locator(emailSel).waitFor({ state: 'visible', timeout: timeoutMs });
+    await page.locator(passwordSel).waitFor({ state: 'visible', timeout: timeoutMs });
+    await page.getByRole('button', { name: 'Sign in' }).waitFor({ state: 'visible', timeout: timeoutMs });
+  } catch (err) {
+    const diag = await buildDiag().catch(() => ({ phase: phaseLabel, role }));
+    throw new Error(
+      `Login page readiness failed for role "${role}" in ${phaseLabel}: ${err?.message || err} [diagnostics=${JSON.stringify(diag)}]`,
+      { cause: err }
+    );
+  }
 }
 
 const DEFAULT_FORBIDDEN_ADMIN_TEXTS = [
@@ -1006,24 +1180,59 @@ export async function openStagingUiSession(chromium, frontendUrl, apiBase, runUi
     const args = attempts[i];
     if (!args) break;
     const browser = await chromium.launch({ headless: true, args });
+    let performedStateChange = false;
+    const markStateChangingAction = () => {
+      performedStateChange = true;
+    };
     try {
-      return await runUiFlow(browser);
+      return await runUiFlow(browser, { markStateChangingAction });
     } catch (err) {
       lastErr = err;
       const code = matchTransientNavError(err);
-      const rawMsg = err?.message || String(err);
-      retryTrail.push({ sessionAttempt: i + 1, code: code || 'NON_TRANSIENT', message: rawMsg });
+      const rawMsg = sanitizeSecretError(err?.message || String(err)) || 'Staging UI session failed';
+      retryTrail.push({ sessionAttempt: i + 1, code: code || 'NON_TRANSIENT', performedStateChange, message: rawMsg });
 
-      if (i === 0 && allowSessionRetry && code) {
-        const host = new URL(frontendUrl).hostname;
-        let nextArgs = args;
-        if (!explicitRules) {
-          const ipv4 = await resolveFrontendIpv4(host).catch(() => null);
-          if (ipv4) nextArgs = [`--host-resolver-rules=MAP ${host} ${ipv4}`];
+      const canRetryReadOnly =
+        i === 0
+        && allowSessionRetry
+        && !performedStateChange
+        && Boolean(code)
+        && (Boolean(err?.isReadOnlyNavigationError) || code.startsWith('ERR_'));
+
+      if (canRetryReadOnly) {
+        const hostCandidates = [];
+        for (const candidateUrl of [frontendUrl, apiBase]) {
+          if (!candidateUrl) continue;
+          try {
+            const h = new URL(candidateUrl).hostname;
+            if (h && !hostCandidates.includes(h)) hostCandidates.push(h);
+          } catch {
+            // ignore unparseable URL
+          }
         }
-        console.warn(`[RETRY ${phaseLabel}] Browser session interrupted by transient ${code}; relaunching fresh Chromium session (${nextArgs !== args ? 'IPv4 resolver rule' : 'preserved resolver'}) after ${retryDelayMs}ms: ${rawMsg}`);
+
+        let nextArgs = args;
+        const resolvedRules = [];
+        if (!explicitRules && hostCandidates.length > 0) {
+          for (const host of hostCandidates) {
+            const ipv4 = await resolveFrontendIpv4(host).catch(() => null);
+            if (ipv4) resolvedRules.push(`MAP ${host} ${ipv4}`);
+          }
+          if (resolvedRules.length > 0) {
+            nextArgs = [`--host-resolver-rules=${resolvedRules.join(', ')}`];
+          }
+        }
+        console.warn(`[RETRY ${phaseLabel}] Browser session interrupted during read-only navigation (${code}); relaunching fresh Chromium session (${resolvedRules.length > 0 ? `IPv4 rules: ${resolvedRules.join(', ')}` : 'preserved resolver'}) after ${retryDelayMs}ms: ${rawMsg}`);
         if (typeof onRetry === 'function') {
-          onRetry({ sessionAttempt: i + 1, maxSessions: 2, delayMs: retryDelayMs, code, usedIpv4Rule: nextArgs !== args, message: rawMsg });
+          onRetry({
+            sessionAttempt: i + 1,
+            maxSessions: 2,
+            delayMs: retryDelayMs,
+            code,
+            usedIpv4Rule: resolvedRules.length > 0,
+            resolvedHosts: hostCandidates,
+            message: rawMsg,
+          });
         }
         attempts.push(nextArgs);
         await sleep(retryDelayMs);
@@ -1049,7 +1258,7 @@ export async function consumeResetLinkInBrowser({
   resetToken,
   newPassword,
 }) {
-  return await openStagingUiSession(chromium, frontendUrl, apiBase, async (browser) => {
+  return await openStagingUiSession(chromium, frontendUrl, apiBase, async (browser, { markStateChangingAction }) => {
     const pageErrors = [];
     const sawProd = [];
     const page = await browser.newPage();
@@ -1073,6 +1282,7 @@ export async function consumeResetLinkInBrowser({
       await page.locator('#new-password').fill(newPassword);
       await page.locator('#confirm-new-password').fill(newPassword);
 
+      markStateChangingAction();
       const { matched: resetResp } = await awaitResponseAcrossAction(page, {
         predicate: (r) => r.url().endsWith('/api/auth/reset-password') && r.request().method() === 'POST',
         actionFn: () => page.getByRole('button', { name: 'Reset Password' }).click(),
@@ -1254,7 +1464,7 @@ export async function runStep7PortalUiAcceptance({
     chromium,
     frontendUrl,
     apiBase,
-    async (browser) => {
+    async (browser, { markStateChangingAction }) => {
       const errors = [];
       const apiFailures = [];
       let sawStg = false;
@@ -1277,9 +1487,10 @@ export async function runStep7PortalUiAcceptance({
       const onNavRetry = (evt) => retryEvents.push(evt);
       try {
         await navigateWithRetry(page, `${frontendUrl}/login/faculty`, { phaseLabel: 'step_7_faculty_login', onRetry: onNavRetry });
-        await page.locator('#faculty-login-email').waitFor({ state: 'visible', timeout: 15_000 });
+        await waitForPortalLoginReady(page, 'faculty', { phaseLabel: 'step_7_faculty_login_ready' });
         await page.locator('#faculty-login-email').fill(advisorEmail);
         await page.locator('#faculty-login-password').fill(advisorPass);
+        markStateChangingAction();
         await page.getByRole('button', { name: 'Sign in' }).click();
         await page.waitForURL((u) => u.pathname.startsWith('/faculty'), { timeout: 25_000 });
         await navigateWithRetry(page, `${frontendUrl}/faculty/od-approvals`, { phaseLabel: 'step_7_faculty_od', onRetry: onNavRetry });
@@ -1287,7 +1498,7 @@ export async function runStep7PortalUiAcceptance({
 
         await page.evaluate(() => localStorage.clear());
         await navigateWithRetry(page, `${frontendUrl}/login/admin`, { phaseLabel: 'step_7_admin_login', onRetry: onNavRetry });
-        await page.locator('#admin-login-email').waitFor({ state: 'visible', timeout: 15_000 });
+        await waitForPortalLoginReady(page, 'admin', { phaseLabel: 'step_7_admin_login_ready' });
         await page.locator('#admin-login-email').fill(adminEmail);
         await page.locator('#admin-login-password').fill(adminPass);
         await page.getByRole('button', { name: 'Sign in' }).click();
@@ -1297,7 +1508,7 @@ export async function runStep7PortalUiAcceptance({
 
         await page.evaluate(() => localStorage.clear());
         await navigateWithRetry(page, `${frontendUrl}/login/student`, { phaseLabel: 'step_7_student_login', onRetry: onNavRetry });
-        await page.locator('#student-login-email').waitFor({ state: 'visible', timeout: 15_000 });
+        await waitForPortalLoginReady(page, 'student', { phaseLabel: 'step_7_student_login_ready' });
         await page.locator('#student-login-email').fill(studentEmail);
         await page.locator('#student-login-password').fill(studentPass);
         await page.getByRole('button', { name: 'Sign in' }).click();
@@ -1399,7 +1610,7 @@ export async function runExtendedUiAcceptance({
       chromium,
       frontendUrl,
       apiBase,
-      async (browser) => {
+      async (browser, { markStateChangingAction }) => {
         const errors = [];
         const apiFailures = [];
         const coordinatorAdvisorCalls = [];
@@ -1426,8 +1637,10 @@ export async function runExtendedUiAcceptance({
         try {
           // 1. Coordinator browser flow + OD routing + RBAC check
           await navigateWithRetry(page, `${frontendUrl}/login/faculty`, { phaseLabel: 'ext_coordinator_login', onRetry: onNavRetry });
+          await waitForPortalLoginReady(page, 'faculty', { phaseLabel: 'ext_coordinator_login_ready' });
           await page.locator('#faculty-login-email').fill(coordinatorEmail);
           await page.locator('#faculty-login-password').fill(coordinatorPass);
+          markStateChangingAction();
           await page.getByRole('button', { name: 'Sign in' }).click();
           await page.waitForURL((u) => u.pathname.startsWith('/faculty'), { timeout: 25_000 });
           await page.locator('h1', { hasText: 'Department Coordinator Portal' }).waitFor({ state: 'visible', timeout: 15_000 });
@@ -1485,8 +1698,10 @@ export async function runExtendedUiAcceptance({
           // 2. AI Coach live Deloitte HCE + contextual multi-turn continuity
           await page.evaluate(() => localStorage.clear());
           await navigateWithRetry(page, `${frontendUrl}/login/student`, { phaseLabel: 'ext_student_login', onRetry: onNavRetry });
+          await waitForPortalLoginReady(page, 'student', { phaseLabel: 'ext_student_login_ready' });
           await page.locator('#student-login-email').fill(studentEmail);
           await page.locator('#student-login-password').fill(studentPass);
+          markStateChangingAction();
           await page.getByRole('button', { name: 'Sign in' }).click();
           await page.waitForURL((u) => u.pathname.startsWith('/student'), { timeout: 25_000 });
 
@@ -1494,6 +1709,7 @@ export async function runExtendedUiAcceptance({
           await page.locator('h1', { hasText: 'AI Coach' }).waitFor({ state: 'visible', timeout: 15_000 });
           const chatInput = page.getByPlaceholder('Ask your AI coach anything...');
 
+          markStateChangingAction();
           const chatTurn1P = page.waitForResponse((r) => r.url().includes('/api/ai/chat') && r.request().method() === 'POST', { timeout: 65_000 });
           await chatInput.fill('do you know i got placement in Deloitte and if you know tell me my role?');
           await page.locator('form button[type="submit"]').click();
@@ -1707,7 +1923,7 @@ export async function runAcceptance() {
     report.checks.dashboardRecommendationsApi = assertDashboardRecommendationsResponse(recsApiRes, recsApiRes.requestId || 'none');
     logStepPass('rec-api', `Dashboard AI recommendations API returned ${report.checks.dashboardRecommendationsApi.count} normalized items (degraded=${report.checks.dashboardRecommendationsApi.degraded})`);
 
-    const uiResult = await openStagingUiSession(chromium, frontendUrl, apiBase, async (browser) => {
+    const uiResult = await openStagingUiSession(chromium, frontendUrl, apiBase, async (browser, { markStateChangingAction }) => {
       const errors = [];
       const apiFailures = [];
       let sawStg = false;
@@ -1729,9 +1945,10 @@ export async function runAcceptance() {
         });
 
         await navigateWithRetry(page, `${frontendUrl}/login/student`, { phaseLabel: 'recommendations_only_login' });
-        await page.locator('#student-login-email').waitFor({ state: 'visible', timeout: 15_000 });
+        await waitForPortalLoginReady(page, 'student', { phaseLabel: 'recommendations_only_login_ready' });
         await page.locator('#student-login-email').fill(studentEmail);
         await page.locator('#student-login-password').fill(studentPass);
+        markStateChangingAction();
         await verifyDashboardRecommendationsUi(
           page,
           async () => {

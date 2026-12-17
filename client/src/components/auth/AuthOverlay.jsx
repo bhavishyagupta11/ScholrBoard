@@ -1,4 +1,4 @@
-import { Suspense, useEffect } from 'react';
+import { useEffect } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { X } from 'lucide-react';
 import { LandingPage, prefetchRoleRoutes, prefetchRoutePath } from '../../routes/routeRegistry.js';
@@ -31,13 +31,13 @@ export function AuthOverlay() {
 
   return (
     <div className="auth-overlay-page">
-      <div className="auth-overlay-background" aria-hidden="true" inert="">
-        <Suspense fallback={<div className="min-h-screen" />}>
-          <LandingPage />
-        </Suspense>
-      </div>
+      <div className="auth-overlay-background" aria-hidden="true" inert="" />
 
-      <div className="auth-overlay-backdrop" onMouseDown={() => navigate('/')}>
+      <div
+        className="auth-overlay-backdrop"
+        onMouseDown={() => navigate('/')}
+        onMouseEnter={() => LandingPage.preload?.()}
+      >
         <section
           className="auth-overlay-dialog"
           role="dialog"
@@ -56,6 +56,8 @@ export function AuthOverlay() {
               type="button"
               className="auth-overlay-close"
               onClick={() => navigate('/')}
+              onMouseEnter={() => LandingPage.preload?.()}
+              onFocus={() => LandingPage.preload?.()}
               aria-label="Close authentication"
             >
               <X size={20} />

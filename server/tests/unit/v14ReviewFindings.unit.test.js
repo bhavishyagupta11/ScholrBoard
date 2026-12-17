@@ -43,6 +43,8 @@ import {
   verifyDashboardRecommendationsUi,
   openStagingUiSession,
   matchTransientNavError,
+  sanitizeDiagnosticUrl,
+  waitForPortalLoginReady,
   navigateWithRetry,
   assertRoleRouteBlocked,
 } from '../../../testing/scripts/verify-staging-acceptance.mjs';
@@ -1843,6 +1845,130 @@ describe('V14 Code-Review Findings A–H Verification', () => {
         /ERR_NETWORK_IO_SUSPENDED/
       );
       assert.equal(resetLaunches, 1);
+
+      // 5. matchTransientNavError recognizes page.goto Timeout (NAV_TIMEOUT) & transport drops, rejects non-goto waits
+      assert.equal(
+        matchTransientNavError(new Error('page.goto: Timeout 25000ms exceeded.\nNavigating to https://scholr-board-staging.vercel.app/login/faculty, waiting until domcontentloaded')),
+        'NAV_TIMEOUT'
+      );
+      assert.equal(matchTransientNavError(new Error('page.goto: net::ERR_CONNECTION_TIMED_OUT')), 'ERR_CONNECTION_TIMED_OUT');
+      assert.equal(matchTransientNavError(new Error('locator.waitFor: Timeout 15000ms exceeded')), null);
+      assert.equal(sanitizeDiagnosticUrl('https://scholr-board-staging.vercel.app/reset-password?token=secret123#frag'), 'https://scholr-board-staging.vercel.app/reset-password');
+
+      // 6. navigateWithRetry recovers from page.goto Timeout 25000ms, attaches sanitized navDiag (stripping query tokens)
+      let timeoutAttempts = 0;
+      const timeoutPage = {
+        isClosed: () => false,
+        url: () => 'https://scholr-board-staging.vercel.app/reset-password?token=topsecret999',
+        goto: async () => {
+          timeoutAttempts += 1;
+          if (timeoutAttempts === 1) throw new Error('page.goto: Timeout 25000ms exceeded.');
+          return { status: () => 200 };
+        },
+      };
+      const recoveredTimeoutRes = await navigateWithRetry(timeoutPage, 'https://scholr-board-staging.vercel.app/reset-password?token=topsecret999', {
+        maxAttempts: 2,
+        baseDelayMs: 1,
+        phaseLabel: 'unit_nav_timeout_recovery',
+        waitFn: async () => {},
+      });
+      assert.equal(recoveredTimeoutRes.status(), 200);
+      assert.equal(timeoutAttempts, 2);
+
+      const alwaysTimeoutPage = {
+        isClosed: () => false,
+        url: () => 'https://scholr-board-staging.vercel.app/login/faculty?token=leakedcheck',
+        goto: async () => {
+          throw new Error('page.goto: Timeout 25000ms exceeded.');
+        },
+      };
+      await assert.rejects(
+        () => navigateWithRetry(alwaysTimeoutPage, 'https://scholr-board-staging.vercel.app/login/faculty?token=leakedcheck', {
+          maxAttempts: 2,
+          baseDelayMs: 1,
+          phaseLabel: 'unit_nav_timeout_exhausted',
+          waitFn: async () => {},
+        }),
+        (err) => {
+          assert.match(err.message, /NAV_TIMEOUT/);
+          assert.match(err.message, /\[navDiag=/);
+          assert.doesNotMatch(err.message, /leakedcheck/);
+          assert.equal(err.isReadOnlyNavigationError, true);
+          return true;
+        }
+      );
+
+      // 7. openStagingUiSession retries read-only NAV_TIMEOUT before mutations, and NEVER retries after markStateChangingAction()
+      let readOnlyTimeoutLaunches = 0;
+      const recoveredReadOnly = await openStagingUiSession(
+        {
+          launch: async () => {
+            readOnlyTimeoutLaunches += 1;
+            return { close: async () => {} };
+          },
+        },
+        'https://scholr-board-staging.vercel.app',
+        'https://scholrboard-staging.onrender.com/api',
+        async () => {
+          if (readOnlyTimeoutLaunches === 1) {
+            const err = new Error('page.goto: Timeout 25000ms exceeded.');
+            err.isReadOnlyNavigationError = true;
+            throw err;
+          }
+          return { recoveredAfterTimeout: true };
+        },
+        { allowSessionRetry: true, waitFn: async () => {}, retryDelayMs: 1, phaseLabel: 'readonly_timeout_retry' }
+      );
+      assert.deepEqual(recoveredReadOnly, { recoveredAfterTimeout: true });
+      assert.equal(readOnlyTimeoutLaunches, 2);
+
+      let postMutationLaunches = 0;
+      await assert.rejects(
+        () => openStagingUiSession(
+          {
+            launch: async () => {
+              postMutationLaunches += 1;
+              return { close: async () => {} };
+            },
+          },
+          'https://scholr-board-staging.vercel.app',
+          'https://scholrboard-staging.onrender.com/api',
+          async (_browser, { markStateChangingAction }) => {
+            markStateChangingAction();
+            const err = new Error('page.goto: net::ERR_NETWORK_IO_SUSPENDED after POST submit');
+            err.isReadOnlyNavigationError = true;
+            throw err;
+          },
+          { allowSessionRetry: true, waitFn: async () => {}, retryDelayMs: 1, phaseLabel: 'post_mutation_no_retry' }
+        ),
+        /ERR_NETWORK_IO_SUSPENDED/
+      );
+      assert.equal(postMutationLaunches, 1);
+
+      // 8. waitForPortalLoginReady verifies portal readiness separately and rejects error boundaries cleanly
+      const mkReadyPage = (boundaryCount) => ({
+        url: () => 'https://scholr-board-staging.vercel.app/login/faculty',
+        waitForURL: async () => {},
+        getByTestId: () => ({ count: async () => boundaryCount }),
+        getByRole: () => ({ waitFor: async () => {} }),
+        locator: (sel) => ({
+          waitFor: async () => {},
+          innerText: async () => (sel === '.auth-overlay-title' ? 'Faculty access' : ''),
+          allInnerTexts: async () => ['Faculty access'],
+        }),
+      });
+      await waitForPortalLoginReady(mkReadyPage(0), 'faculty', { phaseLabel: 'unit_ready_ok' });
+      await assert.rejects(
+        () => waitForPortalLoginReady(mkReadyPage(1), 'faculty', { phaseLabel: 'unit_ready_boundary' }),
+        /Login page readiness failed for role "faculty".*RouteErrorBoundary rendered fallback UI/
+      );
+
+      // 9. Critical-path HTML/overlay optimizations stay intact
+      const indexHtml = fs.readFileSync(path.join(repoRoot, 'client/index.html'), 'utf8');
+      const authOverlaySrc = fs.readFileSync(path.join(repoRoot, 'client/src/components/auth/AuthOverlay.jsx'), 'utf8');
+      const headWithoutNoscript = indexHtml.replace(/<noscript>[\s\S]*?<\/noscript>/gi, '');
+      assert.equal(/<link[^>]+fonts\.googleapis\.com/i.test(headWithoutNoscript), false);
+      assert.equal(authOverlaySrc.includes('<LandingPage />'), false);
     } finally {
       console.warn = origWarn;
     }

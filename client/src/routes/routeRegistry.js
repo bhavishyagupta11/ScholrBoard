@@ -1,8 +1,21 @@
 import { lazyWithPreload } from '../utils/routeLoader.js';
+import { StudentLoginPage } from '../pages/auth/StudentLoginPage';
+import { FacultyLoginPage } from '../pages/auth/FacultyLoginPage';
+import { AdminLoginPage } from '../pages/auth/AdminLoginPage';
 
-export const StudentLoginPage = lazyWithPreload(() => import('../pages/auth/StudentLoginPage').then((m) => ({ default: m.StudentLoginPage })));
-export const FacultyLoginPage = lazyWithPreload(() => import('../pages/auth/FacultyLoginPage').then((m) => ({ default: m.FacultyLoginPage })));
-export const AdminLoginPage = lazyWithPreload(() => import('../pages/auth/AdminLoginPage').then((m) => ({ default: m.AdminLoginPage })));
+const withPreloadCompat = (Component) => {
+  Component.preload = () => Promise.resolve(Component);
+  return Component;
+};
+
+export {
+  StudentLoginPage,
+  FacultyLoginPage,
+  AdminLoginPage,
+};
+withPreloadCompat(StudentLoginPage);
+withPreloadCompat(FacultyLoginPage);
+withPreloadCompat(AdminLoginPage);
 export const ResetPasswordPage = lazyWithPreload(() => import('../pages/auth/ResetPasswordPage.jsx').then((m) => ({ default: m.ResetPasswordPage })));
 export const LandingPage = lazyWithPreload(() => import('../pages/LandingPage.jsx').then((m) => ({ default: m.LandingPage })));
 

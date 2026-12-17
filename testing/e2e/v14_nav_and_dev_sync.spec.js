@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { loginViaUI, loadTestUsers } from '../helpers/auth.js';
-import { createHiddenInputParser, consumeHiddenInputChunk, extractResetToken, verifyDashboardRecommendationsUi, navigateWithRetry, assertRoleRouteBlocked } from '../scripts/verify-staging-acceptance.mjs';
+import { createHiddenInputParser, consumeHiddenInputChunk, extractResetToken, verifyDashboardRecommendationsUi, navigateWithRetry, waitForPortalLoginReady, assertRoleRouteBlocked } from '../scripts/verify-staging-acceptance.mjs';
 
 const API_BASE = process.env.E2E_API_URL || 'http://localhost:5000/api';
 
@@ -799,5 +799,59 @@ test.describe('V14 Navigation Responsiveness, Fault Isolation & Developer Sync R
     await page.getByRole('button', { name: 'Make current' }).click();
     expect(switchedCurrentCount).toBe(1);
     await expect(page.getByText('Current résumé version updated.')).toBeVisible();
+  });
+
+  test('Login portals hydrate fast under stalled external Google Fonts, skip background carousel PNGs, and recover from simulated nav timeout', async ({ page }) => {
+    const pageErrors = [];
+    const requestedAssets = [];
+    page.on('pageerror', (e) => pageErrors.push(e.message));
+    page.on('request', (req) => requestedAssets.push(req.url()));
+
+    // Stall external Google Fonts for 4s — domcontentloaded and /login/faculty readiness must NOT wait on it
+    await page.route('https://fonts.googleapis.com/**', async (route) => {
+      await new Promise((r) => setTimeout(r, 4000));
+      await route.abort('timedout').catch(() => {});
+    });
+
+    const t0 = Date.now();
+    await navigateWithRetry(page, '/login/faculty', { phaseLabel: 'e2e_font_stall_faculty' });
+    await waitForPortalLoginReady(page, 'faculty', { phaseLabel: 'e2e_font_stall_faculty_ready' });
+    const elapsedMs = Date.now() - t0;
+    expect(elapsedMs).toBeLessThan(2500);
+
+    // Direct /login/faculty visit must not eagerly fetch Landing hero screenshots or Admin chunks
+    expect(requestedAssets.some((u) => u.includes('admin-dashboard.png') || u.includes('faculty-dashboard.png') || u.includes('AdminLayout'))).toBe(false);
+
+    // All login routes resolve and become ready without losing portal title or inputs
+    for (const [routePath, role] of [['/login', 'student'], ['/login/student', 'student'], ['/login/admin', 'admin'], ['/login/faculty', 'faculty']]) {
+      await navigateWithRetry(page, routePath, { phaseLabel: `e2e_route_${role}` });
+      await waitForPortalLoginReady(page, role, { phaseLabel: `e2e_ready_${role}` });
+    }
+
+    // Simulated Playwright 25000ms navigation timeout on read-only /login/faculty recovers on retry + readiness passes
+    let gotoAttempt = 0;
+    const retries = [];
+    const wrappedPage = {
+      isClosed: () => page.isClosed(),
+      url: () => page.url(),
+      goto: async (u, opts) => {
+        gotoAttempt += 1;
+        if (gotoAttempt === 1) {
+          throw new Error(`page.goto: Timeout 25000ms exceeded.\nNavigating to ${u}, waiting until domcontentloaded`);
+        }
+        return page.goto(u, opts);
+      },
+    };
+    const recovered = await navigateWithRetry(wrappedPage, '/login/faculty', {
+      maxAttempts: 2,
+      baseDelayMs: 50,
+      phaseLabel: 'e2e_nav_timeout_retry',
+      onRetry: (evt) => retries.push(evt),
+    });
+    expect(recovered.status()).toBe(200);
+    expect(retries).toHaveLength(1);
+    expect(retries[0].code).toBe('NAV_TIMEOUT');
+    await waitForPortalLoginReady(page, 'faculty', { phaseLabel: 'e2e_nav_timeout_ready' });
+    expect(pageErrors).toEqual([]);
   });
 });
