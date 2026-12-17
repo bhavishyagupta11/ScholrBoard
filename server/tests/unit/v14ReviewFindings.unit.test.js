@@ -1870,5 +1870,36 @@ describe('V14 Code-Review Findings A–H Verification', () => {
     });
     assert.equal(missingCreds.status, 1);
     assert.match(missingCreds.stderr, /Missing required QA acceptance credential env: adminEmail/);
+
+    const extendedMissingCoord = spawnSync(process.execPath, [scriptPath, '--extended-ui-only'], {
+      cwd: repoRoot,
+      env: { ...baseEnv, SCHOLR_QA_STUDENT_EMAIL: 'stu@example.com', QA_SEED_PASSWORD: 'secret' },
+      encoding: 'utf8',
+    });
+    assert.equal(extendedMissingCoord.status, 1);
+    assert.match(extendedMissingCoord.stderr, /Missing required QA acceptance credential env: coordinatorEmail/);
+  });
+
+  it('Coordinator routing/gating, resume state sync, withdrawal 410 guards, and Render-first Vercel gating hold in source', () => {
+    const coordDash = fs.readFileSync(path.join(repoRoot, 'client/src/pages/CoordinatorDashboard.jsx'), 'utf8');
+    const facDash = fs.readFileSync(path.join(repoRoot, 'client/src/pages/FacultyDashboard.jsx'), 'utf8');
+    const facOd = fs.readFileSync(path.join(repoRoot, 'client/src/pages/FacultyOdApprovals.jsx'), 'utf8');
+    const facApp = fs.readFileSync(path.join(repoRoot, 'client/src/pages/FacultyApprovals.jsx'), 'utf8');
+    const resumePage = fs.readFileSync(path.join(repoRoot, 'client/src/pages/ResumeAnalyzerPage.jsx'), 'utf8');
+    const odCtrl = fs.readFileSync(path.join(repoRoot, 'server/controllers/odController.js'), 'utf8');
+    const uploadCtrl = fs.readFileSync(path.join(repoRoot, 'server/controllers/uploadController.js'), 'utf8');
+    const vercelCfg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'client/vercel.json'), 'utf8'));
+
+    assert.equal(/onClick=\{\(\) => navigate\('\/faculty\/od-approvals'\)\}>[\s\S]{0,260}Pending OD Requests/.test(coordDash), true);
+    assert.equal(/onClick=\{\(\) => navigate\('\/faculty\/approvals'\)\}>[\s\S]{0,260}Pending OD Requests/.test(coordDash), false);
+    assert.equal(/export function FacultyDashboard\(\)[\s\S]*if \(isCoordinator\)\s*\{\s*return <CoordinatorDashboard \/>;\s*\}\s*return <AdvisorDashboard \/>;/.test(facDash), true);
+    assert.equal(facOd.includes('Advisor review only'), true);
+    assert.equal(facApp.includes('Advisor review only'), true);
+    assert.equal(odCtrl.includes("populate('studentId', 'name studentId department semester advisorId')"), true);
+    assert.equal(resumePage.includes('analysis.isCurrent'), true);
+    assert.equal(resumePage.includes('busyActionId'), true);
+    assert.equal(uploadCtrl.includes("res.status(410).send('Document withdrawn')"), true);
+    assert.equal(vercelCfg.git?.deploymentEnabled?.main, false);
+    assert.equal(vercelCfg.git?.deploymentEnabled?.['release/v14-stabilization'], false);
   });
 });

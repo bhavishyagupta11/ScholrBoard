@@ -12,6 +12,7 @@ import ResumeAnalysis from '../models/ResumeAnalysis.js';
 import Application from '../models/Application.js';
 import Activity from '../models/Activity.js';
 import OdRequest from '../models/OdRequest.js';
+import Deletion from '../models/DocumentDeletion.js';
 import { validateResumeFile } from '../middleware/upload.js';
 import {
   extractDocumentOwnerId,
@@ -255,6 +256,9 @@ export const viewResumeFile = async (req, res) => {
           ownerUserId = profile.userId ? profile.userId.toString() : req.user._id.toString();
           resumeUrl = profile.resumeUrl;
         } else {
+          if (mongoose.connection?.readyState === 1 && await Deletion.exists({ documentId: id })) {
+            return res.status(410).send('Document withdrawn');
+          }
           return res.status(404).send('Application not found');
         }
       }
@@ -262,6 +266,10 @@ export const viewResumeFile = async (req, res) => {
 
     if (!resumeUrl) {
       return res.status(404).send('Resume URL is empty');
+    }
+
+    if (!application && mongoose.connection?.readyState === 1 && ((await findAsset(resumeUrl))?.withdrawn || await isWithdrawn(resumeUrl))) {
+      return res.status(410).send('Document withdrawn');
     }
 
     const result = await resolveValidatedDocumentBuffer({
@@ -285,6 +293,9 @@ export const viewCertificateFile = async (req, res) => {
     const { certId } = req.params;
     const profile = await Profile.findOne({ 'certifications._id': certId });
     if (!profile) {
+      if (mongoose.connection?.readyState === 1 && await Deletion.exists({ documentId: certId, kind: 'certificate' })) {
+        return res.status(410).send('Certificate withdrawn');
+      }
       return res.status(404).send('Certificate not found');
     }
 
@@ -324,6 +335,7 @@ export const getSignedResumeUrl = async (req, res) => {
 
     // Check ResumeAnalysis first
     let canonicalUrl = null;
+    let isRetainedApplication = false;
     const analysis = await ResumeAnalysis.findById(id);
 
     if (analysis) {
@@ -335,6 +347,7 @@ export const getSignedResumeUrl = async (req, res) => {
       // Check Application
       const application = await Application.findById(id);
       if (application) {
+        isRetainedApplication = true;
         const studentId = application.studentId || application.student || application.userId;
         if (!await mayReadDocument(req.user, studentId)) {
           return res.status(403).json({ success: false, message: 'Forbidden: You are not authorized to access this resume URL' });
@@ -349,6 +362,9 @@ export const getSignedResumeUrl = async (req, res) => {
           }
           canonicalUrl = profile.resumeUrl;
         } else {
+          if (mongoose.connection?.readyState === 1 && await Deletion.exists({ documentId: id })) {
+            return res.status(410).json({ success: false, message: 'Document withdrawn' });
+          }
           return res.status(404).json({ success: false, message: 'Resume document not found' });
         }
       }
@@ -356,6 +372,10 @@ export const getSignedResumeUrl = async (req, res) => {
 
     if (!canonicalUrl) {
       return res.status(404).json({ success: false, message: 'Resume URL is empty' });
+    }
+
+    if (!isRetainedApplication && mongoose.connection?.readyState === 1 && ((await findAsset(canonicalUrl))?.withdrawn || await isWithdrawn(canonicalUrl))) {
+      return res.status(410).json({ success: false, message: 'Document withdrawn' });
     }
 
     if (!canonicalUrl.startsWith('http')) {

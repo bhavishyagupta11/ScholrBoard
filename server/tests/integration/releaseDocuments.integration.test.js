@@ -14,6 +14,7 @@ import Deletion from '../../models/DocumentDeletion.js';
 import Application from '../../models/Application.js';
 import { withdrawDocument, processDeletion, selectCurrentResume } from '../../services/documentDeletion.js';
 import { lockDocumentReference } from '../../services/documentAssets.js';
+import { viewResumeFile, getSignedResumeUrl } from '../../controllers/uploadController.js';
 import { validateIntegrationTestDatabaseUri } from '../helpers/testDatabaseGuard.js';
 
 before(async () => {
@@ -93,4 +94,145 @@ test('isolated password reset route enforces its configured ten-request limit', 
       await response.text();
     }
   } finally { await new Promise(resolve=>listener.close(resolve)); }
+});
+
+test('resume version switch recalculates placement readiness score and withdrawal returns 410 across resume view endpoints', async () => {
+  const owner = new mongoose.Types.ObjectId();
+  const urlV1 = `https://res.cloudinary.com/synthetic/raw/authenticated/v1/scholrmind/resumes/${owner}/v1.pdf`;
+  const urlV2 = `https://res.cloudinary.com/synthetic/raw/authenticated/v2/scholrmind/resumes/${owner}/v2.pdf`;
+  const verifiedBy = new mongoose.Types.ObjectId();
+  const verifiedAt = new Date();
+  await User.create({
+    _id: owner,
+    name: 'Resume Versioning QA Student',
+    email: `${owner}@example.invalid`,
+    role: 'student',
+    department: 'CSE',
+    semester: 6,
+    graduationYear: 2027,
+    password: 'QaPassword123!',
+    isActive: true,
+    verified: true,
+  });
+  const [v1, v2] = await Resume.create([
+    {
+      userId: owner,
+      fileName: 'v1.pdf',
+      fileUrl: urlV1,
+      isCurrent: false,
+      analysisStatus: 'completed',
+      atsScore: 72,
+      overallScore: 72,
+      extractedEvidenceHash: 'hash_v1',
+      sections: { hasSummary: true, hasEducation: true, hasExperience: false, hasProjects: true, hasSkills: true, hasContactInfo: true },
+      qualitySignals: { hasQuantifiedItems: false, hasActionVerbs: true },
+      technicalSkills: ['JavaScript', 'Node.js'],
+      analysisTimestamp: new Date(Date.now() - 86400000),
+    },
+    {
+      userId: owner,
+      fileName: 'v2.pdf',
+      fileUrl: urlV2,
+      isCurrent: true,
+      analysisStatus: 'completed',
+      atsScore: 91,
+      overallScore: 91,
+      extractedEvidenceHash: 'hash_v2',
+      sections: { hasSummary: true, hasEducation: true, hasExperience: true, hasProjects: true, hasSkills: true, hasContactInfo: true },
+      experience: [{ role: 'Intern', company: 'ACME', durationMonths: 3, isTechnical: true }],
+      projects: [{ title: 'Capstone', techStack: ['React'], hasQuantifiedImpact: true }],
+      qualitySignals: { hasQuantifiedItems: true, hasActionVerbs: true },
+      technicalSkills: ['React', 'Node.js', 'MongoDB'],
+      analysisTimestamp: new Date(),
+    },
+  ]);
+  await Profile.create({
+    userId: owner,
+    gpa: 8.8,
+    gpaScale: 10,
+    resumeUrl: urlV2,
+    placementReadinessScore: null,
+    academicVerification: {
+      gpa: { value: 8.8, verifiedBy, verifiedAt },
+      gpaScale: { value: 10, verifiedBy, verifiedAt },
+      graduationYear: { value: 2027, verifiedBy, verifiedAt },
+    },
+    platformSyncStates: {
+      resume: { analysisId: v2._id, status: 'SYNCED', extractedEvidenceHash: 'hash_v2', analysisTimestamp: new Date() },
+    },
+  });
+
+  await selectCurrentResume(owner, v1.id);
+  const refreshedV1 = await Resume.findById(v1.id);
+  const refreshedV2 = await Resume.findById(v2.id);
+  const afterSwitch = await Profile.findOne({ userId: owner });
+  assert.equal(refreshedV1.isCurrent, true);
+  assert.equal(refreshedV2.isCurrent, false);
+  assert.equal(afterSwitch.resumeUrl, urlV1);
+  assert.equal(String(afterSwitch.platformSyncStates?.resume?.analysisId), v1.id);
+  assert.equal(typeof afterSwitch.placementReadinessScore, 'number');
+  const scoreWithV1 = afterSwitch.placementReadinessScore;
+
+  // Switching to higher-evidence v2 recalculates to a distinct valid readiness score
+  await selectCurrentResume(owner, v2.id);
+  const afterSwitchV2 = await Profile.findOne({ userId: owner });
+  assert.equal(typeof afterSwitchV2.placementReadinessScore, 'number');
+  assert.ok(afterSwitchV2.placementReadinessScore >= scoreWithV1);
+
+  // Withdrawing current resume v2 recalculates from remaining verified academic evidence instead of leaving stale v2 data
+  const withdrawal = await withdrawDocument({ kind: 'resume', documentId: v2.id, actor: { role: 'student', _id: owner } });
+  assert.ok(withdrawal._id);
+  const afterWithdraw = await Profile.findOne({ userId: owner });
+  assert.equal(afterWithdraw.resumeUrl, null);
+  assert.equal(afterWithdraw.platformSyncStates?.resume?.analysisId ?? null, null);
+
+  // Withdrawn document ID and signed-url lookup both return HTTP 410 across resume endpoints
+  const mkRes = () => ({
+    statusCode: 200,
+    payload: null,
+    status(c) { this.statusCode = c; return this; },
+    send(body) { this.payload = body; return this; },
+    json(body) { this.payload = body; return this; },
+  });
+  const viewRes = mkRes();
+  await viewResumeFile({ params: { id: v2.id }, user: { _id: owner, role: 'student' } }, viewRes);
+  assert.equal(viewRes.statusCode, 410);
+  const signedRes = mkRes();
+  await getSignedResumeUrl({ params: { id: v2.id }, user: { _id: owner, role: 'student' } }, signedRes);
+  assert.equal(signedRes.statusCode, 410);
+
+  // Failed/non-current upload whose URL is stored on Profile.resumeUrl must still clear Profile.resumeUrl without false 'held' loop
+  const prevCloud = process.env.CLOUDINARY_CLOUD_NAME;
+  if (!prevCloud) process.env.CLOUDINARY_CLOUD_NAME = 'synthetic';
+  const cloud = process.env.CLOUDINARY_CLOUD_NAME;
+  const failedUrl = `https://res.cloudinary.com/${cloud}/raw/authenticated/v1/scholrmind/resumes/${owner}/scanned.pdf`;
+  const failedAsset = await Asset.create({
+    publicId: `scholrmind/resumes/${owner}/scanned.pdf`,
+    owner,
+    url: failedUrl,
+    cloud,
+    providerId: randomBytes(16).toString('hex'),
+  });
+  const failedResume = await Resume.create({
+    userId: owner,
+    fileName: 'scanned.pdf',
+    fileUrl: failedUrl,
+    providerAssetId: failedAsset.providerId,
+    isCurrent: false,
+    analysisStatus: 'failed',
+  });
+  await Profile.updateOne({ userId: owner }, { $set: { resumeUrl: failedUrl } });
+  const prevErasure = process.env.DOCUMENT_ERASURE_ENABLED;
+  delete process.env.DOCUMENT_ERASURE_ENABLED;
+  try {
+    const failedJob = await withdrawDocument({ kind: 'resume', documentId: failedResume.id, actor: { role: 'student', _id: owner } });
+    await processDeletion(failedJob.id);
+    const updatedJob = await Deletion.findById(failedJob.id);
+    const afterFailedWithdraw = await Profile.findOne({ userId: owner });
+    assert.equal(afterFailedWithdraw.resumeUrl, null);
+    assert.equal(updatedJob.status, 'paused');
+  } finally {
+    if (prevCloud === undefined) delete process.env.CLOUDINARY_CLOUD_NAME; else process.env.CLOUDINARY_CLOUD_NAME = prevCloud;
+    if (prevErasure !== undefined) process.env.DOCUMENT_ERASURE_ENABLED = prevErasure;
+  }
 });

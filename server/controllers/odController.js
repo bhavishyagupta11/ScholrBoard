@@ -134,7 +134,7 @@ export const getPendingOds = async (req, res) => {
     query.studentId = { $in: students.map((s) => s._id) };
 
     const ods = await OdRequest.find(query)
-      .populate('studentId', 'name studentId department semester')
+      .populate('studentId', 'name studentId department semester advisorId')
       .sort({ createdAt: 1 });
 
     return res.json({ success: true, ods });

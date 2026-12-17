@@ -170,7 +170,7 @@ export function CoordinatorDashboard() {
                 </div>
               </div>
 
-              <div className="p-4 rounded-lg flex flex-col justify-between cursor-pointer hover:bg-white/5 transition-colors" style={{ background: 'var(--bg-medium)' }} onClick={() => navigate('/faculty/approvals')}>
+              <div className="p-4 rounded-lg flex flex-col justify-between cursor-pointer hover:bg-white/5 transition-colors" style={{ background: 'var(--bg-medium)' }} onClick={() => navigate('/faculty/od-approvals')}>
                 <div className="flex justify-between items-start">
                   <span className="text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>Pending OD Requests</span>
                   <span className="text-cyan-400"><Clock size={16} /></span>

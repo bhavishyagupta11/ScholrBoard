@@ -16,6 +16,7 @@ export async function withdrawDocument({ kind, documentId, actor, reason }) {
   if (!['student','admin'].includes(actor.role)) throw failure(403, 'Document owner or admin required');
   if (actor.role === 'admin' && !reason?.trim()) throw failure(400, 'An administrative deletion reason is required');
   let withdrawnUrl;
+  let createdWithdrawal = false;
   const job = await withTransaction(async session => {
     const existing = await Deletion.findOne({ kind, documentId }).session(session);
     if (existing) {
@@ -34,7 +35,10 @@ export async function withdrawDocument({ kind, documentId, actor, reason }) {
     if (asset) await Asset.updateOne({ _id: asset._id }, { $set: { withdrawn: true }, $inc: { revision: 1 } }, { session });
     if (resume) {
       await Resume.deleteOne({ _id: documentId }, { session });
-      await Profile.updateOne({ userId: owner, resumeUrl: url, ...(resume.isCurrent ? {} : { 'platformSyncStates.resume.analysisId': documentId }) }, { $set: { resumeUrl: null }, $unset: { resumeUpdatedAt: 1 } }, { session });
+      const siblingStillUsesUrl = await Resume.exists({ userId: owner, fileUrl: url }).session(session);
+      if (!siblingStillUsesUrl) {
+        await Profile.updateOne({ userId: owner, resumeUrl: url }, { $set: { resumeUrl: null }, $unset: { resumeUpdatedAt: 1 } }, { session });
+      }
       await Profile.updateOne({ userId: owner, 'platformSyncStates.resume.analysisId': documentId },
         { $unset: { 'platformSyncStates.resume': 1 }, $set: { placementReadinessScore: null } }, { session });
     } else {
@@ -43,10 +47,22 @@ export async function withdrawDocument({ kind, documentId, actor, reason }) {
     const [record] = await Deletion.create([{ documentId, kind, owner, actor: actor._id, reason,
       sourceDigest: sourceDigest(url), asset: asset?._id, status: asset ? 'pending' : 'review', detail: asset ? 'Provider confirmation pending' : 'Legacy storage identity requires inventory review',
     }], { session });
+    createdWithdrawal = true;
     return record;
   });
   documentBufferCache.delete(job.owner, String(documentId));
   if (withdrawnUrl) documentBufferCache.delete(job.owner, withdrawnUrl);
+  if (createdWithdrawal && kind === 'resume') {
+    try {
+      const ownerProfile = await Profile.findOne({ userId: job.owner }).select('_id');
+      if (ownerProfile?._id) {
+        const { recalculateAndSavePlacementScore } = await import('./placementReadinessService.js');
+        await recalculateAndSavePlacementScore(ownerProfile._id, 'RESUME_WITHDRAWN');
+      }
+    } catch (err) {
+      console.warn('[documentDeletion] Placement score recalculation warning:', err.message);
+    }
+  }
   return job;
 }
 
@@ -135,13 +151,38 @@ export async function processDueDeletions() {
 }
 
 export async function selectCurrentResume(userId, id) {
-  return withTransaction(async session => {
+  let profileId = null;
+  await withTransaction(async session => {
     const selected = await Resume.findOne({ _id: id, userId, analysisStatus: 'completed' }).session(session);
     if (!selected) throw failure(404, 'Completed résumé version not found');
+    const ts = selected.analysisTimestamp || selected.updatedAt || selected.createdAt || new Date();
     await Resume.updateMany({ userId, isCurrent: true }, { $set: { isCurrent: false } }, { session });
     await Resume.updateOne({ _id: id }, { $set: { isCurrent: true } }, { session });
-    await Profile.updateOne({ userId }, { $set: { resumeUrl: selected.fileUrl, resumeUpdatedAt: new Date(),
-      'platformSyncStates.resume.analysisId': id, 'platformSyncStates.resume.status': 'SYNCED',
-      'platformSyncStates.resume.extractedEvidenceHash': selected.extractedEvidenceHash || null } }, { session });
+    const updatedProfile = await Profile.findOneAndUpdate(
+      { userId },
+      {
+        $set: {
+          resumeUrl: selected.fileUrl,
+          resumeUpdatedAt: new Date(),
+          'platformSyncStates.resume.analysisId': id,
+          'platformSyncStates.resume.analysisTimestamp': ts,
+          'platformSyncStates.resume.lastVerifiedAt': new Date(),
+          'platformSyncStates.resume.sourceDataUpdatedAt': ts,
+          'platformSyncStates.resume.status': 'SYNCED',
+          'platformSyncStates.resume.syncStatus': 'SYNCED',
+          'platformSyncStates.resume.extractedEvidenceHash': selected.extractedEvidenceHash || null,
+        },
+      },
+      { new: true, session }
+    );
+    profileId = updatedProfile?._id || null;
   });
+  if (profileId) {
+    try {
+      const { recalculateAndSavePlacementScore } = await import('./placementReadinessService.js');
+      await recalculateAndSavePlacementScore(profileId, 'RESUME_VERSION_SELECTED');
+    } catch (err) {
+      console.warn('[documentDeletion] Placement score recalculation warning:', err.message);
+    }
+  }
 }

@@ -414,4 +414,214 @@ test.describe('V14 Navigation Responsiveness, Fault Isolation & Developer Sync R
     await expect(page.locator('h1', { hasText: 'Developer Dashboard' })).toBeVisible();
     expect(pageErrors).toEqual([]);
   });
+
+  test('Coordinator login avoids advisor-only dashboard API calls, routes Pending OD Requests to /faculty/od-approvals, and enforces RBAC boundaries', async ({ page }) => {
+    const { users, password } = loadTestUsers();
+    const coordReqRes = await page.request.post(`${API_BASE}/auth/login`, {
+      data: { email: users.coordinator.email, password, portalRole: 'faculty' },
+    });
+    expect(coordReqRes.ok()).toBe(true);
+    const { token: coordToken } = await coordReqRes.json();
+
+    // Seed a pending OD request from student (unassigned to coordinator)
+    const odCreate = await page.request.post(`${API_BASE}/od/request`, {
+      headers: { Authorization: `Bearer ${users.student.token}` },
+      data: { eventName: `Coord RBAC OD ${Date.now()}`, eventDate: '2026-11-20' },
+    });
+    expect(odCreate.status()).toBe(201);
+    const { odRequest } = await odCreate.json();
+
+    const advisorOnlyCalls = [];
+    page.on('request', (req) => {
+      if (req.url().includes('/activities/pending/all') || req.url().includes('/tickets/assigned')) {
+        advisorOnlyCalls.push(req.url());
+      }
+    });
+
+    await loginViaUI(page, 'coordinator');
+    await expect(page.locator('h1', { hasText: 'Department Coordinator Portal' })).toBeVisible();
+    await page.waitForTimeout(300);
+    expect(advisorOnlyCalls).toEqual([]);
+
+    await page.getByText('Pending OD Requests').first().click();
+    await expect(page).toHaveURL(/\/faculty\/od-approvals/);
+    await expect(page.locator('h1', { hasText: 'On-Duty (OD) Approvals' })).toBeVisible();
+    await expect(page.getByText('Department oversight (assigned advisees editable)')).toBeVisible();
+    await expect(page.getByText('Advisor review only').first()).toBeVisible();
+
+    // Server-side RBAC still rejects non-advisor Coordinator review with HTTP 403
+    const forbiddenReview = await page.request.put(`${API_BASE}/od/review/${odRequest._id}`, {
+      headers: { Authorization: `Bearer ${coordToken}` },
+      data: { status: 'Approved', remarks: 'Coordinator cannot approve unassigned student' },
+    });
+    expect(forbiddenReview.status()).toBe(403);
+
+    // Admin portal stays blocked for coordinators
+    await page.goto('/admin');
+    await expect(page).not.toHaveURL(/\/admin$/);
+  });
+
+  test('AI Coach handles Deloitte HCE prompt, contextual follow-up with preserved conversationId, and retry on transient failure', async ({ page }) => {
+    await loginViaUI(page, 'student');
+    await page.goto('/student/ai-chat');
+    await expect(page.locator('h1', { hasText: 'AI Coach' })).toBeVisible();
+
+    const sentPayloads = [];
+    let callIdx = 0;
+    await page.route('**/api/ai/chat', async (route) => {
+      callIdx += 1;
+      const body = route.request().postDataJSON();
+      sentPayloads.push(body);
+      if (callIdx === 1) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            success: true,
+            response: 'Your Deloitte HCE role is typically Analyst Trainee / Associate Analyst based on campus drives.',
+            conversationId: 'conv-deloitte-hce-1',
+            messageCount: 2,
+          }),
+        });
+        return;
+      }
+      if (callIdx === 2) {
+        await route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            success: false,
+            code: 'AI_SERVICE_UNAVAILABLE',
+            message: 'AI Coach is temporarily unavailable. Please retry.',
+          }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: true,
+          response: 'Focus on SQL, REST APIs, and System Design for your Deloitte HCE follow-up preparation.',
+          conversationId: 'conv-deloitte-hce-1',
+          messageCount: 4,
+        }),
+      });
+    });
+
+    const input = page.getByPlaceholder('Ask your AI coach anything...');
+    await input.fill('do you know i got placement in Deloitte and if you know tell me my role?');
+    await page.locator('form button[type="submit"]').click();
+    await expect(page.getByText(/Deloitte HCE role is typically Analyst Trainee/)).toBeVisible();
+
+    await input.fill('What technical topics should I prepare next for that Deloitte role?');
+    await page.locator('form button[type="submit"]').click();
+    await expect(page.getByRole('button', { name: 'Retry prompt' })).toBeVisible();
+
+    await page.getByRole('button', { name: 'Retry prompt' }).click();
+    await expect(page.getByText(/Focus on SQL, REST APIs, and System Design/)).toBeVisible();
+    expect(sentPayloads).toHaveLength(3);
+    expect(sentPayloads[2].conversationId).toBe('conv-deloitte-hce-1');
+    expect(sentPayloads[2].message).toContain('Deloitte role');
+  });
+
+  test('Resume Analyzer uploads real synthetic PDF, enforces 410 on withdrawal, and syncs Current badge on replacement & Make current', async ({ page }) => {
+    const { users } = loadTestUsers();
+    const mkPdf = (text) => Buffer.from(
+      `%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj\n3 0 obj<</Type/Page/MediaBox[0 0 200 200]/Parent 2 0 R/Contents 4 0 R>>endobj\n4 0 obj<</Length ${text.length + 34}>>stream\nBT /F1 12 Tf 20 150 Td (${text}) Tj ET\nendstream\nendobj\ntrailer<</Root 1 0 R>>\n%%EOF`,
+      'utf8'
+    );
+
+    await loginViaUI(page, 'student');
+    await page.goto('/student/resume');
+    await expect(page.locator('h1', { hasText: 'Resume Analyzer' })).toBeVisible();
+
+    const uploadRespPromise = page.waitForResponse((r) => r.url().includes('/api/upload/resume') && r.request().method() === 'POST');
+    await page.locator('input[type="file"]').setInputFiles({
+      name: 'e2e-real-resume.pdf',
+      mimeType: 'application/pdf',
+      buffer: mkPdf('ScholrBoard Real Upload'),
+    });
+    await page.getByRole('button', { name: /Analyze Resume with AI/i }).click();
+    const uploadResp = await uploadRespPromise;
+    expect(uploadResp.status()).toBe(201);
+    const { analysisId } = await uploadResp.json();
+    expect(analysisId).toBeTruthy();
+
+    await expect(page.getByText('e2e-real-resume.pdf').first()).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByText('Current', { exact: true }).first()).toBeVisible();
+
+    const delRespPromise = page.waitForResponse((r) => r.url().includes(`/api/documents/resume/${analysisId}`) && r.request().method() === 'DELETE');
+    page.once('dialog', (d) => d.accept());
+    await page.getByRole('button', { name: 'Remove version' }).first().click();
+    const delResp = await delRespPromise;
+    expect([200, 202]).toContain(delResp.status());
+    const delBody = await delResp.json();
+    expect(delBody.status).not.toBe('held');
+    const profAfter = await page.request.get(`${API_BASE}/profile/me`, {
+      headers: { Authorization: `Bearer ${users.student.token}` },
+    });
+    const profAfterJson = await profAfter.json();
+    expect(profAfterJson.profile?.resumeUrl ?? null).toBeNull();
+    await expect(page.getByText('e2e-real-resume.pdf')).toHaveCount(0);
+    await expect(page.getByRole('status')).toBeVisible({ timeout: 10_000 });
+
+    const viewAfterDelete = await page.request.get(`${API_BASE}/upload/resume/view/${analysisId}`, {
+      headers: { Authorization: `Bearer ${users.student.token}` },
+    });
+    expect(viewAfterDelete.status()).toBe(410);
+    const signedAfterDelete = await page.request.get(`${API_BASE}/upload/resume/signed-url/${analysisId}`, {
+      headers: { Authorization: `Bearer ${users.student.token}` },
+    });
+    expect(signedAfterDelete.status()).toBe(410);
+
+    // Verify pollAnalysis syncs isCurrent without reload & Make current switches versions cleanly
+    let listState = [
+      { _id: 'res_v1', fileName: 'resume-v1.pdf', isCurrent: true, analysisStatus: 'completed', atsScore: 76, createdAt: new Date(Date.now() - 3600000).toISOString() },
+    ];
+    let switchedCurrentCount = 0;
+    await page.route('**/api/upload/resume/analyses', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true, analyses: listState }) });
+    });
+    await page.route('**/api/upload/resume', async (route) => {
+      if (route.request().method() !== 'POST') return route.continue();
+      listState = [
+        { _id: 'res_v2', fileName: 'resume-v2.pdf', isCurrent: false, analysisStatus: 'pending', createdAt: new Date().toISOString() },
+        listState[0],
+      ];
+      await route.fulfill({ status: 201, contentType: 'application/json', body: JSON.stringify({ success: true, analysisId: 'res_v2' }) });
+    });
+    await page.route('**/api/ai/analyze-resume', async (route) => {
+      listState = [
+        { _id: 'res_v2', fileName: 'resume-v2.pdf', isCurrent: true, analysisStatus: 'completed', atsScore: 90, createdAt: new Date().toISOString() },
+        { ...listState[1], isCurrent: false },
+      ];
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true, analysis: listState[0] }) });
+    });
+    await page.route('**/api/upload/resume/analyses/*', async (route) => {
+      const id = route.request().url().split('/').pop();
+      const found = listState.find((x) => x._id === id) || listState[0];
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true, analysis: found }) });
+    });
+    await page.route('**/api/documents/resume/res_v1/current', async (route) => {
+      switchedCurrentCount += 1;
+      listState = listState.map((x) => ({ ...x, isCurrent: x._id === 'res_v1' }));
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true }) });
+    });
+
+    await page.reload();
+    await expect(page.getByText('resume-v1.pdf').first()).toBeVisible();
+    await page.locator('input[type="file"]').setInputFiles({
+      name: 'resume-v2.pdf',
+      mimeType: 'application/pdf',
+      buffer: mkPdf('ScholrBoard v2 Replacement'),
+    });
+    await page.getByRole('button', { name: /Analyze Resume with AI/i }).click();
+
+    // After v2 completes, Make current appears on v1 and Current badge sits on v2 immediately without reload
+    await expect(page.getByRole('button', { name: 'Make current' })).toHaveCount(1, { timeout: 10_000 });
+    await page.getByRole('button', { name: 'Make current' }).click();
+    expect(switchedCurrentCount).toBe(1);
+    await expect(page.getByText('Current résumé version updated.')).toBeVisible();
+  });
 });

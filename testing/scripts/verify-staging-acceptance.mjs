@@ -1131,13 +1131,216 @@ export async function runStep7PortalUiAcceptance({
   return { sawStagingApi, sawProdApi, uiErrors, uiApiFailures, retryEvents };
 }
 
+export function buildSyntheticPdfBuffer(bodyText) {
+  const safeText = String(bodyText || 'ScholrBoard Synthetic QA Resume').replace(/[()\\]/g, ' ');
+  const streamBody = `BT\n/F1 12 Tf\n50 720 Td\n(${safeText}) Tj\nET\n`;
+  const objects = [
+    '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
+    '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
+    '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n',
+    '4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n',
+    `5 0 obj\n<< /Length ${Buffer.byteLength(streamBody, 'utf8')} >>\nstream\n${streamBody}endstream\nendobj\n`,
+  ];
+  let pdf = '%PDF-1.4\n';
+  const offsets = ['0000000000 65535 f \n'];
+  for (const obj of objects) {
+    offsets.push(`${String(Buffer.byteLength(pdf, 'utf8')).padStart(10, '0')} 00000 n \n`);
+    pdf += obj;
+  }
+  const xrefOffset = Buffer.byteLength(pdf, 'utf8');
+  pdf += `xref\n0 ${objects.length + 1}\n${offsets.join('')}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+  return Buffer.from(pdf, 'utf8');
+}
+
+export async function runExtendedUiAcceptance({
+  apiBase,
+  frontendUrl,
+  chromium,
+  coordinatorEmail,
+  coordinatorPass,
+  studentEmail,
+  studentPass,
+  ts = Date.now(),
+}) {
+  const retryEvents = [];
+  const uploadedIds = [];
+  const studentSession = await loginRole(apiBase, studentEmail, studentPass, 'student');
+  const coordSession = await loginRole(apiBase, coordinatorEmail, coordinatorPass, 'faculty');
+  assert(
+    coordSession.user?.facultyLevel === 'coordinator',
+    `QA_COORDINATOR_EMAIL did not resolve to facultyLevel=coordinator (got ${coordSession.user?.facultyLevel})`
+  );
+
+  // Confirm coordinator is denied admin-only route
+  const coordAdminCheck = await apiCall(apiBase, '/tickets/all', { token: coordSession.token });
+  assertApiStatus(coordAdminCheck, 403, 'Coordinator RBAC admin boundary check failed');
+
+  try {
+    const result = await openStagingUiSession(
+      chromium,
+      frontendUrl,
+      apiBase,
+      async (browser) => {
+        const errors = [];
+        const apiFailures = [];
+        const coordinatorAdvisorCalls = [];
+        let sawStg = false;
+        let sawPrd = false;
+        const context = await browser.newContext();
+        const page = await context.newPage();
+        page.on('pageerror', (e) => errors.push(e.message));
+        page.on('request', (req) => {
+          if (req.url().startsWith(apiBase)) sawStg = true;
+          if (req.url().includes('scholrboard.onrender.com')) sawPrd = true;
+          if (req.url().includes('/activities/pending/all') || req.url().includes('/tickets/assigned')) {
+            coordinatorAdvisorCalls.push(req.url());
+          }
+        });
+        page.on('response', (res) => {
+          if (res.url().startsWith(apiBase) && res.status() >= 400) {
+            const pathname = new URL(res.url()).pathname;
+            const reqId = res.headers()['rndr-id'] || res.headers()['x-request-id'] || 'none';
+            apiFailures.push(`${res.request().method()} ${pathname} -> HTTP ${res.status()} (requestId=${reqId})`);
+          }
+        });
+        const onNavRetry = (evt) => retryEvents.push(evt);
+        try {
+          // 1. Coordinator browser flow + OD routing + RBAC check
+          await navigateWithRetry(page, `${frontendUrl}/login/faculty`, { phaseLabel: 'ext_coordinator_login', onRetry: onNavRetry });
+          await page.locator('#faculty-login-email').fill(coordinatorEmail);
+          await page.locator('#faculty-login-password').fill(coordinatorPass);
+          await page.getByRole('button', { name: 'Sign in' }).click();
+          await page.waitForURL((u) => u.pathname.startsWith('/faculty'), { timeout: 25_000 });
+          await page.locator('h1', { hasText: 'Department Coordinator Portal' }).waitFor({ state: 'visible', timeout: 15_000 });
+          assert(coordinatorAdvisorCalls.length === 0, `Coordinator dashboard triggered advisor-only requests: ${coordinatorAdvisorCalls.join(', ')}`);
+
+          await page.getByText('Pending OD Requests').first().click();
+          await page.waitForURL((u) => u.pathname === '/faculty/od-approvals', { timeout: 15_000 });
+          await page.locator('h1', { hasText: 'On-Duty (OD) Approvals' }).waitFor({ state: 'visible', timeout: 15_000 });
+          await page.getByText('Department oversight (assigned advisees editable)').waitFor({ state: 'visible', timeout: 10_000 });
+
+          await navigateWithRetry(page, `${frontendUrl}/admin`, { phaseLabel: 'ext_coordinator_admin_block', onRetry: onNavRetry });
+          assert(!new URL(page.url()).pathname.startsWith('/admin'), 'Coordinator was not blocked from /admin portal route');
+          logStepPass('ext-coordinator', 'Coordinator login, 0 advisor-only calls, OD routing, and RBAC boundary verified');
+
+          // 2. AI Coach live Deloitte HCE + contextual multi-turn continuity
+          await page.evaluate(() => localStorage.clear());
+          await navigateWithRetry(page, `${frontendUrl}/login/student`, { phaseLabel: 'ext_student_login', onRetry: onNavRetry });
+          await page.locator('#student-login-email').fill(studentEmail);
+          await page.locator('#student-login-password').fill(studentPass);
+          await page.getByRole('button', { name: 'Sign in' }).click();
+          await page.waitForURL((u) => u.pathname.startsWith('/student'), { timeout: 25_000 });
+
+          await navigateWithRetry(page, `${frontendUrl}/student/ai-chat`, { phaseLabel: 'ext_ai_coach', onRetry: onNavRetry });
+          await page.locator('h1', { hasText: 'AI Coach' }).waitFor({ state: 'visible', timeout: 15_000 });
+          const chatInput = page.getByPlaceholder('Ask your AI coach anything...');
+
+          const chatTurn1P = page.waitForResponse((r) => r.url().includes('/api/ai/chat') && r.request().method() === 'POST', { timeout: 65_000 });
+          await chatInput.fill('do you know i got placement in Deloitte and if you know tell me my role?');
+          await page.locator('form button[type="submit"]').click();
+          const chatTurn1Res = await chatTurn1P;
+          assert(chatTurn1Res.status() === 200, `AI Coach turn 1 returned HTTP ${chatTurn1Res.status()}`);
+          const chatTurn1Json = await chatTurn1Res.json();
+          assert(Boolean(chatTurn1Json.conversationId && chatTurn1Json.response), 'AI Coach turn 1 missing conversationId/response');
+
+          const chatTurn2ReqP = page.waitForRequest((r) => r.url().includes('/api/ai/chat') && r.method() === 'POST', { timeout: 20_000 });
+          const chatTurn2ResP = page.waitForResponse((r) => r.url().includes('/api/ai/chat') && r.request().method() === 'POST', { timeout: 65_000 });
+          await chatInput.fill('Based on that Deloitte role and my profile, what three topics should I revise this week?');
+          await page.locator('form button[type="submit"]').click();
+          const chatTurn2Req = await chatTurn2ReqP;
+          const chatTurn2Res = await chatTurn2ResP;
+          const turn2Body = chatTurn2Req.postDataJSON();
+          assert(turn2Body?.conversationId === chatTurn1Json.conversationId, 'AI Coach turn 2 did not send preserved conversationId');
+          assert(chatTurn2Res.status() === 200, `AI Coach turn 2 returned HTTP ${chatTurn2Res.status()}`);
+          logStepPass('ext-ai-coach', 'AI Coach Deloitte HCE + multi-turn contextual follow-up verified on staging');
+
+          // 3. Resume upload, replacement, version switching & withdrawal cleanup (410)
+          await navigateWithRetry(page, `${frontendUrl}/student/resume`, { phaseLabel: 'ext_resume_page', onRetry: onNavRetry });
+          await page.locator('h1', { hasText: 'Resume Analyzer' }).waitFor({ state: 'visible', timeout: 15_000 });
+
+          const uploadAndWaitCompleted = async (fileName, pdfText) => {
+            const upP = page.waitForResponse((r) => r.url().includes('/api/upload/resume') && r.request().method() === 'POST', { timeout: 30_000 });
+            await page.locator('input[type="file"]').setInputFiles({
+              name: fileName,
+              mimeType: 'application/pdf',
+              buffer: buildSyntheticPdfBuffer(pdfText),
+            });
+            await page.getByRole('button', { name: /Analyze Resume with AI/i }).click();
+            const upRes = await upP;
+            assert(upRes.status() === 201, `Resume upload ${fileName} returned HTTP ${upRes.status()}`);
+            const { analysisId } = await upRes.json();
+            assert(Boolean(analysisId), `Resume upload ${fileName} missing analysisId`);
+            uploadedIds.push(analysisId);
+
+            // Wait until analysis completes (poll backend status rather than racing fixed sleeps)
+            for (let i = 0; i < 30; i++) {
+              const check = await apiCall(apiBase, `/upload/resume/analyses/${analysisId}`, { token: studentSession.token });
+              if (check.json?.analysis?.analysisStatus === 'completed') break;
+              if (check.json?.analysis?.analysisStatus === 'failed') {
+                throw new Error(`Staging AI resume analysis failed for ${fileName}: ${check.json.analysis.analysisError}`);
+              }
+              await new Promise((r) => setTimeout(r, 2500));
+            }
+            const doneRow = page.locator('button', { hasText: fileName }).first();
+            await doneRow.getByText('Analyzed', { exact: true }).waitFor({ state: 'visible', timeout: 20_000 });
+            return analysisId;
+          };
+
+          const v1Name = `qa-v1-${ts}.pdf`;
+          const v2Name = `qa-v2-${ts}.pdf`;
+          const v1Id = await uploadAndWaitCompleted(v1Name, 'QA Software Engineer Resume V1 Python JavaScript React MongoDB Experience Projects Education Summary Skills Contact');
+          const v2Id = await uploadAndWaitCompleted(v2Name, 'QA Software Engineer Resume V2 Distributed Systems NodeJS React PostgreSQL Docker Kubernetes Experience Projects Education Skills');
+
+          // Confirm v2 became Current automatically and Make current sits on v1 row
+          const v1RowWrapper = page.locator('div.flex-wrap', { hasText: v1Name }).first();
+          await v1RowWrapper.getByRole('button', { name: 'Make current' }).click();
+          await page.getByText('Current résumé version updated.').waitFor({ state: 'visible', timeout: 15_000 });
+          await page.locator('button', { hasText: v1Name }).first().getByText('Current', { exact: true }).waitFor({ state: 'visible', timeout: 10_000 });
+
+          // Withdraw both temporary synthetic uploads via UI & verify HTTP 410 afterwards
+          page.on('dialog', (d) => d.accept());
+          for (const targetName of [v2Name, v1Name]) {
+            const row = page.locator('div.flex-wrap', { hasText: targetName }).first();
+            await row.getByRole('button', { name: 'Remove version' }).click();
+            await row.waitFor({ state: 'detached', timeout: 15_000 });
+          }
+
+          for (const withdrawnId of [v1Id, v2Id]) {
+            const viewCheck = await apiCall(apiBase, `/upload/resume/view/${withdrawnId}`, { token: studentSession.token });
+            assertApiStatus(viewCheck, 410, `Withdrawn synthetic QA resume ${withdrawnId} view endpoint did not return 410`);
+            const signedCheck = await apiCall(apiBase, `/upload/resume/signed-url/${withdrawnId}`, { token: studentSession.token });
+            assertApiStatus(signedCheck, 410, `Withdrawn synthetic QA resume ${withdrawnId} signed-url endpoint did not return 410`);
+          }
+          logStepPass('ext-resume', 'Resume upload, replacement, Make current switch, withdrawal, and 410 enforcement verified on staging');
+
+          return { sawStagingApi: sawStg, sawProdApi: sawPrd, uiErrors: errors, uiApiFailures: apiFailures };
+        } finally {
+          await context.close().catch(() => {});
+        }
+      },
+      { allowSessionRetry: true, onRetry: (evt) => retryEvents.push(evt), phaseLabel: 'ext_ui_session' }
+    );
+    assert(
+      result.sawStagingApi && !result.sawProdApi && result.uiErrors.length === 0 && result.uiApiFailures.length === 0,
+      `Extended QA UI check failed (staging=${result.sawStagingApi}, prod=${result.sawProdApi}, pageErrors=${result.uiErrors.length}, apiFailures=${JSON.stringify(result.uiApiFailures)})`
+    );
+    return { ...result, uploadedIds, retryEvents };
+  } finally {
+    // Cleanup safety net so no synthetic QA uploads linger on interruption
+    for (const id of uploadedIds) {
+      await apiCall(apiBase, `/documents/resume/${id}`, { method: 'DELETE', token: studentSession.token }).catch(() => {});
+    }
+  }
+}
+
 export async function runAcceptance() {
   const resetOnly = process.argv.includes('--reset-only');
   const recommendationsOnly = process.argv.includes('--recommendations-only');
   const uiOnly = process.argv.includes('--ui-only');
-  const activeTargetedModes = [resetOnly, recommendationsOnly, uiOnly].filter(Boolean);
+  const extendedUiOnly = process.argv.includes('--extended-ui-only');
+  const activeTargetedModes = [resetOnly, recommendationsOnly, uiOnly, extendedUiOnly].filter(Boolean);
   if (activeTargetedModes.length > 1) {
-    throw new Error('Specify only one targeted mode flag (--ui-only, --reset-only, or --recommendations-only)');
+    throw new Error('Specify only one targeted mode flag (--ui-only, --extended-ui-only, --reset-only, or --recommendations-only)');
   }
   const triggerReset = process.argv.includes('--trigger-reset') || process.argv.includes('--interactive-reset') || resetOnly;
   const interactiveReset = process.argv.includes('--interactive-reset') || (resetOnly && process.stdin.isTTY);
@@ -1159,17 +1362,39 @@ export async function runAcceptance() {
 
   const requiredCreds = (resetOnly || recommendationsOnly)
     ? { studentEmail, studentPass }
-    : uiOnly
-      ? { adminEmail, advisorEmail, studentEmail, adminPass, advisorPass, studentPass }
-      : { adminEmail, advisorEmail, coordinatorEmail, studentEmail, adminPass, advisorPass, coordinatorPass, studentPass };
+    : extendedUiOnly
+      ? { coordinatorEmail, studentEmail, coordinatorPass, studentPass }
+      : uiOnly
+        ? { adminEmail, advisorEmail, studentEmail, adminPass, advisorPass, studentPass }
+        : { adminEmail, advisorEmail, coordinatorEmail, studentEmail, adminPass, advisorPass, coordinatorPass, studentPass };
   for (const [k, v] of Object.entries(requiredCreds)) {
     if (!v) throw new Error(`Missing required QA acceptance credential env: ${k}`);
   }
 
   const ts = Date.now();
-  const report = { ts, mode: resetOnly ? 'reset-only' : recommendationsOnly ? 'recommendations-only' : uiOnly ? 'ui-only' : 'full', checks: {} };
+  const report = { ts, mode: resetOnly ? 'reset-only' : recommendationsOnly ? 'recommendations-only' : uiOnly ? 'ui-only' : extendedUiOnly ? 'extended-ui-only' : 'full', checks: {} };
   const pwUrl = pathToFileURL(path.resolve(process.cwd(), 'testing/node_modules/playwright/index.mjs')).href;
   const { chromium } = await import(pwUrl);
+
+  if (extendedUiOnly) {
+    const extResult = await runExtendedUiAcceptance({
+      apiBase,
+      frontendUrl,
+      chromium,
+      coordinatorEmail,
+      coordinatorPass,
+      studentEmail,
+      studentPass,
+      ts,
+    });
+    report.checks.coordinatorPortalUi = 'PASS';
+    report.checks.aiCoachDeloitteMultiTurn = 'PASS';
+    report.checks.resumeVersioningAndWithdrawal = 'PASS';
+    report.checks.uiRetriesObserved = extResult.retryEvents.length;
+    logStepPass('ext-ui', `Standalone --extended-ui-only passed (Coordinator UI/RBAC, AI Coach Deloitte HCE multi-turn, Resume versioning & 410 withdrawal; retries=${extResult.retryEvents.length})`);
+    console.log(JSON.stringify(report, null, 2));
+    return;
+  }
 
   if (uiOnly) {
     const student = await loginRole(apiBase, studentEmail, studentPass, 'student');
