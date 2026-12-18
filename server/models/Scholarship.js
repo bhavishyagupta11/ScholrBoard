@@ -28,6 +28,18 @@ const scholarshipSchema = new mongoose.Schema(
         min: 0.0,
         max: 10.0,
       },
+      gpaScale: {
+        type: Number,
+        enum: [4, 10, 100],
+        default: 10,
+      },
+      gpaThresholds: [
+        {
+          _id: false,
+          scale: { type: Number, enum: [4, 10, 100], required: true },
+          minimum: { type: Number, min: 0, max: 100, required: true },
+        },
+      ],
       eligibleDepartments: [
         {
           type: String,

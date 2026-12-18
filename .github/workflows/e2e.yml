@@ -8,18 +8,10 @@ on:
 
 jobs:
   e2e:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
 
-    services:
-      mongodb:
-        image: mongo:7
-        ports:
-          - 27017:27017
-
     env:
-      MONGODB_URI: mongodb://127.0.0.1:27017/scholrboard_e2e
-      JWT_SECRET: ci_test_jwt_secret_key_32chars_min
       NODE_ENV: test
       CLIENT_ORIGIN: http://localhost:5173
       E2E_BASE_URL: http://localhost:5173
@@ -28,6 +20,25 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Check tracked exports and high-confidence credential patterns
+        run: python3 testing/scripts/check-sensitive-files.py
+
+      - name: Provision disposable replica for this job
+        shell: bash
+        run: |
+          set -euo pipefail
+          id=$(openssl rand -hex 8)
+          replica="qa_$id"
+          docker run -d --name scholr-ci -p 127.0.0.1:27017:27017 mongo:7 mongod --replSet "$replica" --bind_ip_all
+          for i in {1..30}; do docker exec scholr-ci mongosh --quiet --eval 'db.adminCommand({ping:1}).ok' && break; sleep 1; done
+          docker exec scholr-ci mongosh --quiet --eval "rs.initiate({_id:'$replica',members:[{_id:0,host:'127.0.0.1:27017'}]})"
+          for i in {1..30}; do docker exec scholr-ci mongosh --quiet --eval 'quit(db.hello().isWritablePrimary ? 0 : 1)' && break; sleep 1; done
+          docker exec scholr-ci mongosh --quiet --eval 'quit(db.hello().isWritablePrimary ? 0 : 1)'
+          uri="mongodb://127.0.0.1:27017/scholrboard_e2e_$id?replicaSet=$replica&directConnection=true"
+          token=$(openssl rand -hex 48)
+          echo "::add-mask::$token"
+          printf '%s\n' "SCHOLR_TEST_RUN_ID=$id" "MONGODB_URI=$uri" "MONGODB_URI_TEST=$uri" "JWT_SECRET=$token" >> "$GITHUB_ENV"
 
       - uses: actions/setup-node@v4
         with:
@@ -70,7 +81,7 @@ jobs:
 
       - name: Wait for services
         run: |
-          npx wait-on http://localhost:5000/api/health http://localhost:5173 --timeout 120000
+          npx --yes wait-on http://localhost:5000/api/health http://localhost:5173 --timeout 120000
 
       - name: Run Playwright E2E tests
         run: npm run test:e2e

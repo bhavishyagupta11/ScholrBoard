@@ -1,3 +1,4 @@
+import { emailPattern } from '../utils/emailPattern.js';
 import mongoose from 'mongoose';
 
 const contactMessageSchema = new mongoose.Schema(
@@ -13,7 +14,7 @@ const contactMessageSchema = new mongoose.Schema(
       trim: true,
       lowercase: true,
       match: [
-        /^\w+([.-]?\w+)*@\w+([.-]?\w+)*(\.\w{2,4})+$/,
+        emailPattern,
         'Please provide a valid email address',
       ],
     },

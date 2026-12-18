@@ -11,13 +11,13 @@ const fetchJson = async (url, retries = 2) => {
       const res = await fetch(url, { headers, signal: controller.signal }).finally(() => clearTimeout(timeout));
       
       if (res.status === 404) {
-        throw new Error('profile not found');
+        throw Object.assign(new Error('profile not found'), { statusCode: 404 });
       }
       if (res.status === 429) {
-        throw new Error('rate limit exceeded');
+        throw Object.assign(new Error('rate limit exceeded'), { statusCode: 429 });
       }
       if (!res.ok) {
-        throw new Error(`API error (${res.status})`);
+        throw Object.assign(new Error(`API error (${res.status})`), { statusCode: 502 });
       }
       return await res.json();
     } catch (err) {

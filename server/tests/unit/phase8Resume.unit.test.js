@@ -984,11 +984,14 @@ describe('Phase 8.7: Comprehensive Authorization, SSRF & Signed URL Security Reg
     }
   });
 
-  it('allows faculty and admin to view student resume analysis and resume documents', async () => {
+  it('allows the assigned advisor and admin to view student resume analysis and rejects unassigned faculty', async () => {
     const { getResumeAnalysis } = await import('../../controllers/uploadController.js');
     const ResumeAnalysis = (await import('../../models/ResumeAnalysis.js')).default;
     const origFindById = ResumeAnalysis.findById;
+    const User = (await import('../../models/User.js')).default;
+    const originalUserLookup = User.findById;
     try {
+      User.findById = () => ({ select: () => ({ lean: async () => ({ role: 'student', advisorId: 'privileged_faculty' }) }) });
       ResumeAnalysis.findById = async () => ({
         _id: '507f191e810c19729de860ea',
         userId: 'student_owner_123',
@@ -1009,7 +1012,12 @@ describe('Phase 8.7: Comprehensive Authorization, SSRF & Signed URL Security Reg
         assert.strictEqual(jsonResult.success, true);
         assert.strictEqual(jsonResult.analysis.overallScore, 88);
       }
+      let denied;
+      await getResumeAnalysis({ params: { id: '507f191e810c19729de860ea' }, user: { _id: 'unassigned', role: 'faculty' } },
+        { status(code) { denied = code; return this; }, json() {} });
+      assert.equal(denied, 403);
     } finally {
+      User.findById = originalUserLookup;
       ResumeAnalysis.findById = origFindById;
     }
   });

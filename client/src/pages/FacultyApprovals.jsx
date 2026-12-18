@@ -13,11 +13,12 @@ import CustomSelect from '../components/common/CustomSelect.jsx';
 export function FacultyApprovals() {
   const { user } = useAuth();
   const role = user?.role || localStorage.getItem('role');
+  const isCoordinator = user?.role === 'faculty' && user?.facultyLevel === 'coordinator';
 
   const [pendingList, setPendingList] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
-  const [stats, setStats] = useState({ Pending: 0, Approved: 0, Rejected: 0 });
+  const [stats, setStats] = useState({ Pending: 0, Approved: 0, Rejected: 0, 'Needs Revision': 0 });
 
   const [searchTerm, setSearchTerm] = useState('');
   const [filterDept, setFilterDept] = useState('All');
@@ -47,7 +48,8 @@ export function FacultyApprovals() {
           setStats({
             Pending: res.pending ?? 0,
             Approved: res.approved ?? 0,
-            Rejected: res.rejected ?? 0
+            Rejected: res.rejected ?? 0,
+            'Needs Revision': res.needsRevision ?? res.activitySummary?.['Needs Revision'] ?? 0,
           });
         }
       }
@@ -106,9 +108,16 @@ export function FacultyApprovals() {
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div>
-        <h1 className="text-3xl font-bold" style={{color:'var(--text-primary)'}}>Activity Approvals</h1>
-        <p className="mt-2" style={{color:'var(--text-secondary)'}}>Review and approve student activity submissions</p>
+      <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+        <div>
+          <h1 className="text-3xl font-bold" style={{color:'var(--text-primary)'}}>Activity Approvals</h1>
+          <p className="mt-2" style={{color:'var(--text-secondary)'}}>Review and approve student activity submissions</p>
+        </div>
+        {role !== 'admin' && (
+          <div className="badge badge-blue self-start md:self-auto">
+            {isCoordinator ? 'Department oversight (assigned advisees editable)' : 'Assigned advisees only'}
+          </div>
+        )}
       </div>
 
       {error && (
@@ -118,7 +127,7 @@ export function FacultyApprovals() {
       )}
 
       {/* Summary Stats */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4">
         <div className="card p-4">
           <div className="flex justify-between items-center">
             <div className="text-2xl font-bold text-yellow-400">{stats.Pending}</div>
@@ -132,6 +141,13 @@ export function FacultyApprovals() {
             <CheckCircle size={20} className="text-green-400 opacity-50" />
           </div>
           <div className="text-sm mt-1" style={{color:'var(--text-secondary)'}}>Approved (Total)</div>
+        </div>
+        <div className="card p-4">
+          <div className="flex justify-between items-center">
+            <div className="text-2xl font-bold text-orange-400">{stats['Needs Revision'] ?? 0}</div>
+            <Clock size={20} className="text-orange-400 opacity-50" />
+          </div>
+          <div className="text-sm mt-1" style={{color:'var(--text-secondary)'}}>Needs Revision</div>
         </div>
         <div className="card p-4">
           <div className="flex justify-between items-center">
@@ -221,26 +237,37 @@ export function FacultyApprovals() {
                       )}
                     </td>
                     <td className="py-4 px-6 text-right">
-                      <div className="flex gap-2 justify-end">
-                        <button
-                          onClick={() => handleReview(item._id, 'Approved')}
-                          className="btn px-3 py-1.5 text-xs bg-green-600/20 text-green-400 hover:bg-green-600 hover:text-white border border-green-600/30"
-                        >
-                          Approve
-                        </button>
-                        <button
-                          onClick={() => handleReview(item._id, 'Needs Revision')}
-                          className="btn px-3 py-1.5 text-xs bg-yellow-600/20 text-yellow-400 hover:bg-yellow-600 hover:text-white border border-yellow-600/30"
-                        >
-                          Request Revision
-                        </button>
-                        <button
-                          onClick={() => handleReview(item._id, 'Rejected')}
-                          className="btn px-3 py-1.5 text-xs bg-red-600/20 text-red-400 hover:bg-red-600 hover:text-white border border-red-600/30"
-                        >
-                          Reject
-                        </button>
-                      </div>
+                      {(() => {
+                        const studentAdvisorId = item.userId?.advisorId?._id || item.userId?.advisorId;
+                        const canReview = role === 'admin'
+                          || (!isCoordinator && !studentAdvisorId)
+                          || Boolean(user?._id && studentAdvisorId && String(studentAdvisorId) === String(user._id));
+                        if (!canReview) {
+                          return <span className="text-xs subtle" title="Only the student's assigned faculty advisor can review">Advisor review only</span>;
+                        }
+                        return (
+                          <div className="flex gap-2 justify-end">
+                            <button
+                              onClick={() => handleReview(item._id, 'Approved')}
+                              className="btn px-3 py-1.5 text-xs bg-green-600/20 text-green-400 hover:bg-green-600 hover:text-white border border-green-600/30"
+                            >
+                              Approve
+                            </button>
+                            <button
+                              onClick={() => handleReview(item._id, 'Needs Revision')}
+                              className="btn px-3 py-1.5 text-xs bg-yellow-600/20 text-yellow-400 hover:bg-yellow-600 hover:text-white border border-yellow-600/30"
+                            >
+                              Request Revision
+                            </button>
+                            <button
+                              onClick={() => handleReview(item._id, 'Rejected')}
+                              className="btn px-3 py-1.5 text-xs bg-red-600/20 text-red-400 hover:bg-red-600 hover:text-white border border-red-600/30"
+                            >
+                              Reject
+                            </button>
+                          </div>
+                        );
+                      })()}
                     </td>
                   </tr>
                 ))

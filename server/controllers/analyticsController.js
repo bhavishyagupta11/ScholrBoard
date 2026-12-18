@@ -1,20 +1,16 @@
 /**
  * analyticsController.js — Learning analytics and progress tracking
  */
+import { academicUpdate } from '../services/academicPolicy.js';
 import LearningProgress from '../models/LearningProgress.js';
 import Analytics from '../models/Analytics.js';
 import { withTransaction } from '../utils/withTransaction.js';
 import Activity from '../models/Activity.js';
 import Profile from '../models/Profile.js';
 import mongoose from 'mongoose';
-import { excludeTestUsers, TEST_EMAIL_REGEX } from '../utils/testFilters.js';
+import { excludeTestUsers, getExcludedTestUserIds } from '../utils/testFilters.js';
 
-// Helper: normalize a date to midnight UTC (strips time component)
-const toMidnight = (d = new Date()) => {
-  const date = new Date(d);
-  date.setUTCHours(0, 0, 0, 0);
-  return date;
-};
+import { studyDay as toMidnight, studyStreaks, recordedDay } from '../services/studyCalendar.js';
 
 // ─── LOG a study session for today ───────────────────────────────────────────
 export const logStudySession = async (req, res) => {
@@ -25,7 +21,8 @@ export const logStudySession = async (req, res) => {
       return res.status(400).json({ success: false, message: 'minutesStudied must be a positive number' });
     }
 
-    const today = toMidnight();
+    const loggedAt = new Date();
+    const today = toMidnight(loggedAt);
     const profile = await Profile.findOne({ userId: req.user._id }).select('learningGoalMinutesPerDay').lean();
 
     // Upsert: increment fields if a record for today already exists
@@ -39,10 +36,11 @@ export const logStudySession = async (req, res) => {
           ...(githubCommitsToday  && { githubCommitsToday }),
         },
         $set: {
+          calendarZone: 'Asia/Kolkata',
           moodScore:          moodScore || null,
           dailyGoalMinutes:   profile?.learningGoalMinutesPerDay ?? 30,
         },
-        $push: topics?.length ? { topics: { $each: topics } } : {},
+        $push: { sessionTimes: loggedAt, ...(topics?.length ? { topics: { $each: topics } } : {}) },
       },
       { new: true, upsert: true, setDefaultsOnInsert: true }
     );
@@ -66,20 +64,21 @@ export const getLearningProgress = async (req, res) => {
     const { days = 14 } = req.query;
     const numDays = Math.min(Math.max(Number(days), 1), 90); // clamp 1–90
 
-    const since = toMidnight(new Date(Date.now() - (numDays - 1) * 86400000));
+
 
     const records = await LearningProgress.find({
       userId: req.user._id,
-      date:   { $gte: since },
+      date:   { $lte: new Date() },
     }).sort({ date: 1 }).select('-__v -userId');
 
     // Fill in zeros for missing days (so charts have complete data)
+    const legacyProgress = records.filter(r => !recordedDay(r) && +r.date >= +toMidnight() - (numDays - 1) * 86400000);
     const filled = [];
     for (let i = numDays - 1; i >= 0; i--) {
       const d = toMidnight(new Date(Date.now() - i * 86400000));
-      const found = records.find(
-        (r) => r.date.toISOString().slice(0, 10) === d.toISOString().slice(0, 10)
-      );
+      const matches = records.filter(r => +recordedDay(r) === +d);
+      const found = matches.length && { ...matches[0].toObject(), date: d, goalAchieved: matches.some(r => r.goalAchieved),
+        ...Object.fromEntries(['totalMinutesStudied','sessionsCount','leetcodeSolvedToday','githubCommitsToday'].map(k => [k,matches.reduce((n,r) => n + (r[k] || 0),0)])) };
       filled.push(
         found || {
           date:                d,
@@ -93,16 +92,12 @@ export const getLearningProgress = async (req, res) => {
     }
 
     // Compute current streak
-    let streak = 0;
-    for (let i = filled.length - 1; i >= 0; i--) {
-      if (filled[i].totalMinutesStudied > 0) streak++;
-      else break;
-    }
+    const { currentStreak: streak, longestStreak, legacyDaysForReview } = studyStreaks(records);
 
     return res.json({
       success: true,
-      progress: filled,
-      streak,
+      progress: filled, legacyProgress,
+      streak, longestStreak, legacyDaysForReview,
       totalMinutes: filled.reduce((s, r) => s + (r.totalMinutesStudied || 0), 0),
     });
   } catch (error) {
@@ -139,9 +134,9 @@ export const getDashboardAnalytics = async (req, res) => {
         { $group: { _id: '$category', count: { $sum: 1 } } },
       ]),
 
-      // One retained record per student per UTC day.
-      LearningProgress.find({ userId, date: { $lte: new Date(today) } })
-        .sort({ date: 1 }).select('date totalMinutesStudied goalAchieved sessionsCount').lean(),
+      // Include original aggregate dates when historical session timestamps are unavailable.
+      LearningProgress.find({ userId, date: { $lte: new Date() } })
+        .sort({ date: 1 }).select('date totalMinutesStudied goalAchieved sessionsCount calendarZone createdAt updatedAt').lean(),
 
       // Latest pre-computed analytics snapshot
       Analytics.findOne({ userId, period: 'monthly' }).sort({ periodStart: -1 }),
@@ -150,7 +145,7 @@ export const getDashboardAnalytics = async (req, res) => {
       Profile.findOne({ userId }),
     ]);
 
-    const activitySummary = { Pending: 0, Approved: 0, Rejected: 0, byCategory: {}, total: 0 };
+    const activitySummary = { Pending: 0, Approved: 0, Rejected: 0, 'Needs Revision': 0, byCategory: {}, total: 0 };
     activityCounts.forEach(({ _id, count }) => {
       if (_id in activitySummary) activitySummary[_id] = count;
       activitySummary.total += count;
@@ -161,16 +156,7 @@ export const getDashboardAnalytics = async (req, res) => {
 
     const weeklyProgress = dailyRecords.filter(record => record.date.getTime() >= today - 6 * dayMs);
     const weeklyStudyMinutes = weeklyProgress.reduce((s, r) => s + (r.totalMinutesStudied || 0), 0);
-    let previousDay = null;
-    let run = 0;
-    let longestStreak = latestAnalytics?.longestStreak ?? 0;
-    for (const record of dailyRecords) {
-      if (record.totalMinutesStudied <= 0) continue;
-      const day = record.date.getTime();
-      run = previousDay !== null && day - previousDay === dayMs ? run + 1 : 1;
-      longestStreak = Math.max(longestStreak, run);
-      previousDay = day;
-    }
+    const { currentStreak, longestStreak, legacyDaysForReview } = studyStreaks(dailyRecords);
 
     const responseData = {
       success: true,
@@ -180,7 +166,7 @@ export const getDashboardAnalytics = async (req, res) => {
         weeklyProgress,
         gpa:               profile?.gpa ?? null,
         attendance:        profile?.attendanceOverall ?? latestAnalytics?.overallAttendance ?? null,
-        currentStreak:     previousDay === today ? run : 0,
+        currentStreak, legacyDaysForReview,
         longestStreak,
         totalPoints:       profile?.achievementPoints ?? latestAnalytics?.totalPointsEarned ?? 0,
         percentileRank:    latestAnalytics?.percentileRank ?? null,
@@ -220,7 +206,7 @@ export const updateAcademicData = async (req, res) => {
       if (gpa !== undefined) academicFields.gpa = gpa;
       if (attendance !== undefined) academicFields.attendanceOverall = attendance;
       if (Object.keys(academicFields).length) {
-        await Profile.updateOne({ userId: req.user._id }, { $set: academicFields }, { session, runValidators: true, upsert: true });
+        await Profile.updateOne({ userId: req.user._id }, await academicUpdate(req.user._id, academicFields, session), { session, runValidators: true, upsert: true });
       }
       return snapshot;
     });
@@ -261,8 +247,10 @@ export const getSystemAnalytics = async (req, res) => {
           const students = await User.find({ role: 'student', advisorId: req.user._id, ...excludeTestUsers() }).select('_id');
           match.userId = { $in: students.map((student) => student._id) };
         } else {
-          const testUsers = await User.find({ email: TEST_EMAIL_REGEX }).select('_id');
-          match.userId = { $nin: testUsers.map(u => u._id) };
+          const testUserIds = await getExcludedTestUserIds(User);
+          if (testUserIds.length > 0) {
+            match.userId = { $nin: testUserIds };
+          }
         }
         return Activity.aggregate([
           { $match: match },
@@ -275,8 +263,10 @@ export const getSystemAnalytics = async (req, res) => {
           const students = await User.find({ role: 'student', advisorId: req.user._id, ...excludeTestUsers() }).select('_id');
           query.userId = { $in: students.map((student) => student._id) };
         } else {
-          const testUsers = await User.find({ email: TEST_EMAIL_REGEX }).select('_id');
-          query.userId = { $nin: testUsers.map(u => u._id) };
+          const testUserIds = await getExcludedTestUserIds(User);
+          if (testUserIds.length > 0) {
+            query.userId = { $nin: testUserIds };
+          }
         }
         return Activity.find(query)
         .populate('userId', 'name studentId department')
@@ -286,7 +276,7 @@ export const getSystemAnalytics = async (req, res) => {
       })(),
     ]);
 
-    const activitySummary = { Pending: 0, Approved: 0, Rejected: 0, Total: 0 };
+    const activitySummary = { Pending: 0, Approved: 0, Rejected: 0, 'Needs Revision': 0, Total: 0 };
     activityStats.forEach(({ _id, count }) => {
       if (_id in activitySummary) activitySummary[_id] = count;
       activitySummary.Total += count;
@@ -462,16 +452,14 @@ export const getPlacementAnalytics = async (req, res) => {
     const User = mongoose.model('User');
     const Application = mongoose.model('Application');
 
-    const [totalStudents, testUsers, deptStudentCounts] = await Promise.all([
+    const [totalStudents, testUserIds, deptStudentCounts] = await Promise.all([
       User.countDocuments({ role: 'student', isActive: true, ...excludeTestUsers() }),
-      User.find({ email: TEST_EMAIL_REGEX }).select('_id'),
+      getExcludedTestUserIds(User),
       User.aggregate([
         { $match: { role: 'student', isActive: true, ...excludeTestUsers() } },
         { $group: { _id: '$department', count: { $sum: 1 } } },
       ]),
     ]);
-
-    const testUserIds = testUsers.map((u) => u._id);
 
     const selectedApps = await Application.find({ status: 'Selected', studentId: { $nin: testUserIds } })
       .populate('studentId', 'department isActive role')
@@ -511,7 +499,7 @@ export const getFacultyActivityStats = async (req, res) => {
       { $group: { _id: '$status', count: { $sum: 1 } } },
     ]);
 
-    const activitySummary = { Pending: 0, Approved: 0, Rejected: 0 };
+    const activitySummary = { Pending: 0, Approved: 0, Rejected: 0, 'Needs Revision': 0 };
     activityStats.forEach(({ _id, count }) => {
       if (_id in activitySummary) activitySummary[_id] = count;
     });
@@ -521,6 +509,7 @@ export const getFacultyActivityStats = async (req, res) => {
       pending: activitySummary.Pending,
       approved: activitySummary.Approved,
       rejected: activitySummary.Rejected,
+      needsRevision: activitySummary['Needs Revision'],
       activitySummary,
     });
   } catch (error) {
@@ -594,7 +583,8 @@ export const getCoordinatorAnalytics = async (req, res) => {
     // Pending Approvals (Activities)
     const pendingApprovalsCount = await Activity.countDocuments({
       userId: { $in: studentIds },
-      status: 'Pending'
+      status: 'Pending',
+      isArchived: { $ne: true },
     });
 
     // Pending ODs

@@ -7,8 +7,11 @@ import odApi from '../api/od.api.js';
 import { BASE_URL } from '../api/index.js';
 import { useScrollAnimation } from '../hooks/useScrollAnimation.js';
 import { usePdfBlob } from '../hooks/usePdfBlob.js';
+import { useAuth } from '../contexts/AuthContext.jsx';
 
 export function FacultyOdApprovals() {
+  const { user } = useAuth();
+  const isCoordinator = user?.role === 'faculty' && user?.facultyLevel === 'coordinator';
   const [ods, setOds] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -88,7 +91,9 @@ export function FacultyOdApprovals() {
           </p>
         </div>
 
-        <div className="badge badge-blue">Assigned advisees only</div>
+        <div className="badge badge-blue">
+          {isCoordinator ? 'Department oversight (assigned advisees editable)' : 'Assigned advisees only'}
+        </div>
       </div>
 
       {error && (
@@ -128,6 +133,10 @@ export function FacultyOdApprovals() {
             {ods.map((od) => {
               const isCurrentReviewing = activeReviewId === od._id;
               const student = od.studentId || {};
+              const studentAdvisorId = student.advisorId?._id || student.advisorId;
+              const canReview = user?.role === 'admin'
+                || (!isCoordinator && !studentAdvisorId)
+                || Boolean(user?._id && studentAdvisorId && String(studentAdvisorId) === String(user._id));
 
               return (
                 <div 
@@ -170,7 +179,12 @@ export function FacultyOdApprovals() {
                   </div>
 
                   {/* Review Buttons */}
-                  {!isCurrentReviewing ? (
+                  {!canReview ? (
+                    <div className="flex items-center justify-between pt-3 border-t text-xs" style={{ borderColor: 'var(--border-color)', color: 'var(--text-secondary)' }}>
+                      <span>Department oversight view — only the student&apos;s assigned faculty advisor may approve or reject.</span>
+                      <span className="badge badge-yellow shrink-0">Advisor review only</span>
+                    </div>
+                  ) : !isCurrentReviewing ? (
                     <div className="flex flex-wrap gap-2 pt-3 border-t" style={{ borderColor: 'var(--border-color)' }}>
                       <button 
                         onClick={() => startReview(od._id, 'Approved')}

@@ -207,7 +207,9 @@ export function SignupForm({ role, onToggleForm, additionalFields = [], presenta
               <label className="block text-sm mb-1 subtle">{field.label}</label>
               {field.type === 'select' ? (
                 <CustomSelect
+                  id={`${role}-signup-${field.name}`}
                   name={field.name}
+                  aria-label={field.label}
                   value={formData[field.name]}
                   onChange={handleChange}
                   placeholder={field.placeholder || 'Select an option'}

@@ -1,3 +1,4 @@
+import { emailPattern } from '../utils/emailPattern.js';
 /**
  * User Model — Core identity and auth record for every platform user.
  *
@@ -36,7 +37,7 @@ const userSchema = new mongoose.Schema(
       trim: true,
       lowercase: true,
       match: [
-        /^\w+([.-]?\w+)*@\w+([.-]?\w+)*(\.\w{2,4})+$/,
+        emailPattern,
         'Please provide a valid email address',
       ],
       index: true,

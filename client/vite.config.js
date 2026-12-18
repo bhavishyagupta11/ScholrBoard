@@ -7,9 +7,23 @@ export default defineConfig({
 	build: {
 		rollupOptions: {
 			output: {
-				manualChunks: {
-					react: ['react', 'react-dom', 'react-router-dom'],
-					charts: ['recharts'],
+				manualChunks(id) {
+					const normalizedId = id.replace(/\\/g, '/');
+					if (
+						normalizedId.includes('/node_modules/react/') ||
+						normalizedId.includes('/node_modules/react-dom/') ||
+						normalizedId.includes('/node_modules/react-router/') ||
+						normalizedId.includes('/node_modules/react-router-dom/') ||
+						normalizedId.includes('/node_modules/scheduler/')
+					) {
+						return 'react';
+					}
+					if (normalizedId.includes('/node_modules/recharts/')) {
+						return 'charts';
+					}
+					if (normalizedId.includes('/node_modules/lucide-react/')) {
+						return 'icons';
+					}
 				},
 			},
 		},

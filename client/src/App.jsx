@@ -1,60 +1,57 @@
-import { lazy, Suspense, useEffect } from 'react';
+import { Suspense } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import './App.css';
 import { ProfileProvider } from './contexts/ProfileContext.jsx';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
+import { getToken } from './api/index.js';
 import { AuthOverlay } from './components/auth/AuthOverlay.jsx';
 import { ThemeProvider } from './contexts/ThemeContext.jsx';
-
-const StudentLoginPage = lazy(() => import('./pages/auth/StudentLoginPage').then((module) => ({ default: module.StudentLoginPage })));
-const FacultyLoginPage = lazy(() => import('./pages/auth/FacultyLoginPage').then((module) => ({ default: module.FacultyLoginPage })));
-const AdminLoginPage = lazy(() => import('./pages/auth/AdminLoginPage').then((module) => ({ default: module.AdminLoginPage })));
-const ResetPasswordPage = lazy(() => import('./pages/auth/ResetPasswordPage.jsx').then((module) => ({ default: module.ResetPasswordPage })));
-const LandingPage = lazy(() => import('./pages/LandingPage.jsx').then((module) => ({ default: module.LandingPage })));
-const StudentLayout = lazy(() => import('./layouts/StudentLayout.jsx').then((module) => ({ default: module.StudentLayout })));
-const FacultyLayout = lazy(() => import('./layouts/FacultyLayout.jsx').then((module) => ({ default: module.FacultyLayout })));
-const AdminLayout = lazy(() => import('./layouts/AdminLayout.jsx').then((module) => ({ default: module.AdminLayout })));
-const DashboardPage = lazy(() => import('./pages/DashboardPage.jsx').then((module) => ({ default: module.DashboardPage })));
-const UploadPage = lazy(() => import('./pages/UploadPage.jsx').then((module) => ({ default: module.UploadPage })));
-const ActivitiesPage = lazy(() => import('./pages/ActivitiesPage.jsx').then((module) => ({ default: module.ActivitiesPage })));
-const PortfolioPage = lazy(() => import('./pages/PortfolioPage.jsx').then((module) => ({ default: module.PortfolioPage })));
-const ProfilePage = lazy(() => import('./pages/ProfilePage.jsx').then((module) => ({ default: module.ProfilePage })));
-const CodingPage = lazy(() => import('./pages/CodingPage.jsx').then((module) => ({ default: module.CodingPage })));
-const ResumeAnalyzerPage = lazy(() => import('./pages/ResumeAnalyzerPage.jsx').then((module) => ({ default: module.ResumeAnalyzerPage })));
-const AIChatPage = lazy(() => import('./pages/AIChatPage.jsx').then((module) => ({ default: module.AIChatPage })));
-const CertificatesPage = lazy(() => import('./pages/CertificatesPage.jsx').then((module) => ({ default: module.CertificatesPage })));
-const StudentOdPage = lazy(() => import('./pages/StudentOdPage.jsx').then((module) => ({ default: module.StudentOdPage })));
-const FacultyDashboard = lazy(() => import('./pages/FacultyDashboard.jsx').then((module) => ({ default: module.FacultyDashboard })));
-const FacultyApprovals = lazy(() => import('./pages/FacultyApprovals.jsx').then((module) => ({ default: module.FacultyApprovals })));
-const FacultyStudents = lazy(() => import('./pages/FacultyStudents.jsx').then((module) => ({ default: module.FacultyStudents })));
-const FacultyStudent360 = lazy(() => import('./pages/FacultyStudent360.jsx').then((module) => ({ default: module.FacultyStudent360 })));
-const FacultyOdApprovals = lazy(() => import('./pages/FacultyOdApprovals.jsx').then((module) => ({ default: module.FacultyOdApprovals })));
-const AdminDashboard = lazy(() => import('./pages/AdminDashboard.jsx').then((module) => ({ default: module.AdminDashboard })));
-const AdminAdvisors = lazy(() => import('./pages/AdminAdvisors.jsx').then((module) => ({ default: module.AdminAdvisors })));
-const AdminAnalytics = lazy(() => import('./pages/AdminAnalytics.jsx').then((module) => ({ default: module.AdminAnalytics })));
-const AdminPlacementDashboard = lazy(() => import('./pages/AdminPlacementDashboard.jsx').then((module) => ({ default: module.AdminPlacementDashboard })));
-const StudentPlacementDashboard = lazy(() => import('./pages/StudentPlacementDashboard.jsx').then((module) => ({ default: module.StudentPlacementDashboard })));
-const AdminPlacements = lazy(() => import('./pages/AdminPlacements.jsx').then((module) => ({ default: module.AdminPlacements })));
-const AdminEvents = lazy(() => import('./pages/AdminEvents.jsx').then((module) => ({ default: module.AdminEvents })));
-const AdminAnnouncements = lazy(() => import('./pages/AdminAnnouncements.jsx').then((module) => ({ default: module.AdminAnnouncements })));
-const DeveloperDashboard = lazy(() => import('./pages/DeveloperDashboard.jsx').then((module) => ({ default: module.DeveloperDashboard })));
-const AdminTalentDiscovery = lazy(() => import('./pages/AdminTalentDiscovery.jsx').then((module) => ({ default: module.AdminTalentDiscovery })));
-const StudentEvents = lazy(() => import('./pages/StudentEvents.jsx').then((module) => ({ default: module.StudentEvents })));
-
-// Info pages
-const AboutUsPage = lazy(() => import('./pages/info/AboutUsPage.jsx').then((module) => ({ default: module.AboutUsPage })));
-const ContactUsPage = lazy(() => import('./pages/info/ContactUsPage.jsx').then((module) => ({ default: module.ContactUsPage })));
-const PrivacyPolicyPage = lazy(() => import('./pages/info/PrivacyPolicyPage.jsx').then((module) => ({ default: module.PrivacyPolicyPage })));
-const TermsPage = lazy(() => import('./pages/info/TermsPage.jsx').then((module) => ({ default: module.TermsPage })));
-const CookiePolicyPage = lazy(() => import('./pages/info/CookiePolicyPage.jsx').then((module) => ({ default: module.CookiePolicyPage })));
-const FaqPage = lazy(() => import('./pages/info/FaqPage.jsx').then((module) => ({ default: module.FaqPage })));
-const SupportPage = lazy(() => import('./pages/info/SupportPage.jsx').then((module) => ({ default: module.SupportPage })));
-
-// V2 additions:
-const StudentSupportPage = lazy(() => import('./pages/StudentSupportPage.jsx').then((module) => ({ default: module.StudentSupportPage })));
-const FacultySupportPage = lazy(() => import('./pages/FacultySupportPage.jsx').then((module) => ({ default: module.FacultySupportPage })));
-const AdminSupportPage = lazy(() => import('./pages/AdminSupportPage.jsx').then((module) => ({ default: module.AdminSupportPage })));
-const CoordinatorDashboard = lazy(() => import('./pages/CoordinatorDashboard.jsx').then((module) => ({ default: module.CoordinatorDashboard })));
+import { RouteErrorBoundary } from './components/RouteBoundary.jsx';
+import {
+	StudentLoginPage,
+	FacultyLoginPage,
+	AdminLoginPage,
+	ResetPasswordPage,
+	LandingPage,
+	StudentLayout,
+	FacultyLayout,
+	AdminLayout,
+	DashboardPage,
+	UploadPage,
+	ActivitiesPage,
+	PortfolioPage,
+	ProfilePage,
+	CodingPage,
+	ResumeAnalyzerPage,
+	AIChatPage,
+	CertificatesPage,
+	StudentOdPage,
+	DeveloperDashboard,
+	StudentPlacementDashboard,
+	StudentEvents,
+	StudentSupportPage,
+	FacultyDashboard,
+	FacultyApprovals,
+	FacultyStudents,
+	FacultyStudent360,
+	FacultyOdApprovals,
+	FacultySupportPage,
+	AdminDashboard,
+	AdminAdvisors,
+	AdminAnalytics,
+	AdminPlacementDashboard,
+	AdminEvents,
+	AdminAnnouncements,
+	AdminTalentDiscovery,
+	AdminSupportPage,
+	AboutUsPage,
+	ContactUsPage,
+	PrivacyPolicyPage,
+	TermsPage,
+	CookiePolicyPage,
+	FaqPage,
+	SupportPage,
+} from './routes/routeRegistry.js';
 
 const PageLoader = () => (
 	<div className="min-h-screen p-6" style={{ background: 'var(--bg-dark)', color: 'var(--text-primary)' }}>
@@ -89,7 +86,7 @@ const getDashboardPath = (role) => {
 const ProtectedRoute = ({ children, allowedRoles }) => {
 	const { user, loading } = useAuth();
 
-	if (loading) {
+	if (loading && !user && getToken()) {
 		return <PageLoader />;
 	}
 	
@@ -111,8 +108,9 @@ export default function App() {
 		<ThemeProvider>
 			<AuthProvider>
 				<ProfileProvider>
-					<BrowserRouter>
-						<Suspense fallback={<PageLoader />}>
+					<BrowserRouter useTransitions={false}>
+						<RouteErrorBoundary>
+							<Suspense fallback={<PageLoader />}>
 							<Routes>
 								<Route path="/" element={<LandingPage />} />
 								<Route path="/landing" element={<LandingPage />} />
@@ -191,6 +189,7 @@ export default function App() {
 								<Route path="*" element={<Navigate to="/" replace />} />
 							</Routes>
 						</Suspense>
+						</RouteErrorBoundary>
 					</BrowserRouter>
 				</ProfileProvider>
 			</AuthProvider>

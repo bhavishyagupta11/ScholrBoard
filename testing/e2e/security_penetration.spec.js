@@ -3,11 +3,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loginViaUI, loadTestUsers } from '../helpers/auth.js';
+import { ensureArtifactDirs } from '../helpers/artifactPaths.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const SCREENSHOT_DIR = 'C:\\Users\\Sbhav\\.gemini\\antigravity\\brain\\130c8d93-91db-40e6-86d1-4bf98d79b24a\\screenshots';
-const TRACE_DIR = 'C:\\Users\\Sbhav\\.gemini\\antigravity\\brain\\130c8d93-91db-40e6-86d1-4bf98d79b24a\\traces';
-const LOG_DIR = 'C:\\Users\\Sbhav\\.gemini\\antigravity\\brain\\130c8d93-91db-40e6-86d1-4bf98d79b24a\\logs';
+const { screenshotsDir: SCREENSHOT_DIR, tracesDir: TRACE_DIR, logsDir: LOG_DIR } = ensureArtifactDirs('security_penetration');
 
 test.describe('Phase 4.4 Security Penetration Route Authorization Tests', () => {
   let users;

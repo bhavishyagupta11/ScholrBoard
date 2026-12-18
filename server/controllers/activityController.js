@@ -1,11 +1,13 @@
 /**
  * activityController.js — Student activity submission and approval workflow
  */
+import { lockDocumentReference } from '../services/documentAssets.js';
+import { sendControllerError } from '../utils/controllerError.js';
 import Activity from '../models/Activity.js';
 import AuditLog from '../models/AuditLog.js';
 import Notification from '../models/Notification.js';
 import { withTransaction } from '../utils/withTransaction.js';
-import { excludeTestUsers, TEST_EMAIL_REGEX } from '../utils/testFilters.js';
+import { excludeTestUsers, getExcludedTestUserIds } from '../utils/testFilters.js';
 
 // ─── STUDENT: Submit a new activity ──────────────────────────────────────────
 export const createActivity = async (req, res) => {
@@ -19,7 +21,9 @@ export const createActivity = async (req, res) => {
       });
     }
 
-    const activity = await Activity.create({
+    const activity = await withTransaction(async session => {
+      for (const url of [req.body.proofUrl, externalLink]) await lockDocumentReference(url, session, req.user._id);
+      const [created] = await Activity.create([{
       userId: req.user._id,
       title:        title.trim(),
       description:  description?.trim(),
@@ -29,6 +33,8 @@ export const createActivity = async (req, res) => {
       duration:     duration?.trim(),
       externalLink: externalLink?.trim(),
       proofUrl:     req.body.proofUrl || req.file?.cloudinaryUrl || null,
+      }], { session });
+      return created;
     });
 
     return res.status(201).json({
@@ -37,15 +43,7 @@ export const createActivity = async (req, res) => {
       activity,
     });
   } catch (error) {
-    if (error.name === 'ValidationError') {
-      return res.status(400).json({
-        success: false,
-        message: 'Validation failed',
-        errors: Object.values(error.errors).map((e) => e.message),
-      });
-    }
-    console.error('createActivity error:', error);
-    return res.status(500).json({ success: false, message: 'Failed to submit activity' });
+    return sendControllerError(res, error, 'Failed to submit activity', 'createActivity error:');
   }
 };
 
@@ -145,7 +143,10 @@ export const updateActivity = async (req, res) => {
       activity.status = 'Pending';
     }
 
-    await activity.save();
+    await withTransaction(async session => {
+      for (const url of [activity.proofUrl, activity.externalLink]) await lockDocumentReference(url, session, req.user._id);
+      await activity.save({ session });
+    });
 
     await AuditLog.create({
       action: 'update_activity',
@@ -160,8 +161,7 @@ export const updateActivity = async (req, res) => {
     });
     return res.json({ success: true, message: 'Activity updated', activity });
   } catch (error) {
-    console.error('updateActivity error:', error);
-    return res.status(500).json({ success: false, message: 'Failed to update activity' });
+    return sendControllerError(res, error, 'Failed to update activity', 'updateActivity error:');
   }
 };
 
@@ -207,8 +207,10 @@ export const getPendingActivities = async (req, res) => {
       query.userId = { $in: assignedStudents.map((student) => student._id) };
     } else if (req.user.role === 'admin') {
       const { default: User } = await import('../models/User.js');
-      const testUsers = await User.find({ email: TEST_EMAIL_REGEX }).select('_id');
-      query.userId = { $nin: testUsers.map(u => u._id) };
+      const testUserIds = await getExcludedTestUserIds(User);
+      if (testUserIds.length > 0) {
+        query.userId = { $nin: testUserIds };
+      }
     }
 
     if (category) query.category = category;

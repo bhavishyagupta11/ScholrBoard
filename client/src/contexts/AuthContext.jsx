@@ -10,6 +10,7 @@
 import { useState, useEffect, createContext, useContext } from 'react';
 import authApi from '../api/auth.api.js';
 import { clearToken, getToken } from '../api/index.js';
+import { getSafeInitialAuthState, getValidatedCachedUser } from '../utils/authSession.js';
 
 const AuthContext = createContext(undefined);
 
@@ -57,9 +58,9 @@ const clearUserCache = () => {
 // ─── Provider ─────────────────────────────────────────────────────────────────
 
 export function AuthProvider({ children }) {
-  const [user, setUser]             = useState(() => getCachedUser());
-  const [loading, setLoading]       = useState(true);
-  const [role, setRole] = useState(localStorage.getItem('role') || null);
+  const [initialAuthState] = useState(() => getSafeInitialAuthState(getToken, getCachedUser, clearUserCache));
+  const [user, setUser]             = useState(() => initialAuthState.user);
+  const [loading, setLoading]       = useState(() => initialAuthState.loading);
   const [error, setError]           = useState(null);
   const [resilientMode, setResilientMode] = useState(false);
 
@@ -78,18 +79,20 @@ export function AuthProvider({ children }) {
   // Listen for storage changes (cross-tab sync)
   useEffect(() => {
     const handleStorageChange = (e) => {
-      if (e.key === 'scholrmind_token' || e.key === CACHE_KEY || e.key === 'role' || e.key === 'isAuthenticated') {
+      if (e.key === null || e.key === 'scholrmind_token' || e.key === CACHE_KEY || e.key === 'role' || e.key === 'isAuthenticated') {
         const token = localStorage.getItem('scholrmind_token');
         const cachedUser = getCachedUser();
         
         console.log('[AuthContext] Storage event detected. Syncing auth state.');
-        if (!token || !cachedUser) {
-          console.warn('[AuthContext] Token or user cache cleared in another tab. Logging out.');
+        const validated = getValidatedCachedUser(token, cachedUser);
+        if (!validated.tokenValid) {
+          console.warn('[AuthContext] Token or user cache cleared/invalidated in another tab. Logging out.');
+          clearUserCache();
           setUser(null);
           setResilientMode(false);
         } else {
           console.log('[AuthContext] Active session detected in another tab. Syncing user.');
-          setUser(cachedUser);
+          setUser(validated.user);
         }
       }
     };
@@ -172,9 +175,11 @@ export function AuthProvider({ children }) {
 
   // Initial auth check on mount
   useEffect(() => {
+    let cancelled = false;
+
     const fetchMeWithRetry = async () => {
-      const maxRetries = 3;
-      const backoffs = [1000, 2000, 4000];
+      const maxRetries = 2;
+      const backoffs = [400, 800];
       
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
         const timestamp = new Date().toISOString();
@@ -205,18 +210,37 @@ export function AuthProvider({ children }) {
     const initAuth = async () => {
       const token = getToken();
       if (!token) {
-        setLoading(false);
+        clearUserCache();
+        if (!cancelled) {
+          setUser(null);
+          setResilientMode(false);
+          setLoading(false);
+        }
         return;
       }
 
       try {
         const res = await fetchMeWithRetry();
+        if (cancelled || !getToken()) {
+          if (!getToken()) {
+            clearUserCache();
+            if (!cancelled) setUser(null);
+          }
+          return;
+        }
         if (res.user) {
           cacheUser(res.user);
           setUser(res.user);
           setResilientMode(false);
         }
       } catch (err) {
+        if (cancelled || !getToken()) {
+          if (!getToken()) {
+            clearUserCache();
+            if (!cancelled) setUser(null);
+          }
+          return;
+        }
         const status = err.status;
         const isAuthError = status === 401 || status === 403;
 
@@ -228,19 +252,25 @@ export function AuthProvider({ children }) {
         } else {
           console.warn('[AuthContext] Initial check failed due to infrastructure issue. Entering resilient mode with cached user.', err);
           setResilientMode(true);
-          const cached = getCachedUser();
-          if (cached) {
-            setUser(cached);
+          const validated = getValidatedCachedUser(getToken(), getCachedUser());
+          if (validated.tokenValid && validated.user) {
+            setUser(validated.user);
           } else {
+            if (!validated.tokenValid) clearUserCache();
             setUser(null);
           }
         }
       } finally {
-        setLoading(false);
+        if (!cancelled) {
+          setLoading(false);
+        }
       }
     };
 
     initAuth();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // ─── Register ───────────────────────────────────────────────────────────────

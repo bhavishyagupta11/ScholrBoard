@@ -14,9 +14,10 @@ import {
   RefreshCw, X, User, Mail, GraduationCap, Briefcase, Star,
   ExternalLink,
 } from 'lucide-react';
-import { BASE_URL } from '../api/index.js';
+import { BASE_URL, apiRequest } from '../api/index.js';
 import uploadApi from '../api/upload.api.js';
 import aiApi from '../api/ai.api.js';
+import { useProfile } from '../contexts/ProfileContext.jsx';
 import { usePdfBlob } from '../hooks/usePdfBlob.js';
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -731,13 +732,19 @@ function HistoryItem({ analysis, isActive, onClick }) {
           <p className="text-xs subtle">{new Date(analysis.createdAt).toLocaleString()}</p>
         </div>
       </div>
-      <span className={`badge ${badgeClass} shrink-0`}>{badgeLabel}</span>
+      <div className="flex items-center gap-2 shrink-0">
+        {analysis.isCurrent && (
+          <span className="badge badge-blue">Current</span>
+        )}
+        <span className={`badge ${badgeClass}`}>{badgeLabel}</span>
+      </div>
     </button>
   );
 }
 
 // ─── Main page ────────────────────────────────────────────────────────────────
 export function ResumeAnalyzerPage() {
+  const { refreshProfile } = useProfile();
 
   // ── Upload state ────────────────────────────────────────────────────────────
   const [file,          setFile]          = useState(null);
@@ -753,7 +760,9 @@ export function ResumeAnalyzerPage() {
   const [activeAnalysis, setActiveAnalysis] = useState(null);
   const [processing,     setProcessing]     = useState(false);
   const [analysisError,  setAnalysisError]  = useState(null);
+  const [deletionStatus, setDeletionStatus] = useState('');
   const [loadingHistory, setLoadingHistory] = useState(true);
+  const [busyActionId,   setBusyActionId]   = useState(null);
 
   const pollTimerRef = useRef(null);
   const fileInputRef = useRef(null);
@@ -766,22 +775,46 @@ export function ResumeAnalyzerPage() {
   // ── Poll a single analysis until completed/failed ────────────────────────────
   const pollAnalysis = useCallback((id) => {
     clearInterval(pollTimerRef.current);
+    let consecutiveErrors = 0;
 
     const check = async () => {
       try {
         const res = await uploadApi.getResumeAnalysis(id);
         const a   = res.analysis || res;
+        consecutiveErrors = 0;
 
         // Only apply to UI if this polled item is still the active selection
         if (activeIdRef.current === id) {
           setActiveAnalysis(a);
         }
 
-        // Refresh history list so badges update
-        setAnalyses(prev => prev.map(x => resolveId(x._id) === id ? { ...x, analysisStatus: a.analysisStatus } : x));
+        // Refresh history list so badges and active version flags stay synchronized
+        setAnalyses(prev => prev.map(x => {
+          const itemId = resolveId(x._id);
+          if (itemId === id) {
+            return {
+              ...x,
+              analysisStatus: a.analysisStatus,
+              isCurrent: typeof a.isCurrent === 'boolean' ? a.isCurrent : x.isCurrent,
+              atsScore: a.atsScore ?? x.atsScore,
+            };
+          }
+          if (a.analysisStatus === 'completed' && a.isCurrent) {
+            return { ...x, isCurrent: false };
+          }
+          return x;
+        }));
 
         if (a.analysisStatus === 'completed' || a.analysisStatus === 'failed') {
           clearInterval(pollTimerRef.current);
+          if (a.analysisStatus === 'completed') {
+            uploadApi.getResumeAnalyses()
+              .then((listRes) => {
+                if (Array.isArray(listRes?.analyses)) setAnalyses(listRes.analyses);
+              })
+              .catch(() => {});
+            refreshProfile?.();
+          }
           if (activeIdRef.current === id) {
             setProcessing(false);
             if (a.analysisStatus === 'failed') {
@@ -799,11 +832,14 @@ export function ResumeAnalyzerPage() {
           }
         }
       } catch (err) {
+        consecutiveErrors += 1;
         console.error('Poll error:', err);
-        clearInterval(pollTimerRef.current);
-        if (activeIdRef.current === id) {
-          setProcessing(false);
-          setAnalysisError('Lost connection while checking analysis status.');
+        if (consecutiveErrors >= 3) {
+          clearInterval(pollTimerRef.current);
+          if (activeIdRef.current === id) {
+            setProcessing(false);
+            setAnalysisError('Lost connection while checking analysis status.');
+          }
         }
       }
     };
@@ -812,7 +848,7 @@ export function ResumeAnalyzerPage() {
     check();
     // Then every 4 seconds
     pollTimerRef.current = setInterval(check, 4000);
-  }, []);
+  }, [refreshProfile]);
 
   useEffect(() => () => clearInterval(pollTimerRef.current), []);
 
@@ -873,14 +909,14 @@ export function ResumeAnalyzerPage() {
   }, [processing, pollAnalysis]);
 
   // ── Fetch history list ───────────────────────────────────────────────────────
-  const fetchAnalyses = useCallback(async () => {
+  const fetchAnalyses = useCallback(async ({ skipAutoSelect = false } = {}) => {
     try {
       const res = await uploadApi.getResumeAnalyses();
       const list = res.analyses || [];
       setAnalyses(list);
 
       // Auto-select latest analysis on initial load if none currently selected
-      if (!activeIdRef.current && list.length > 0) {
+      if (!skipAutoSelect && !activeIdRef.current && list.length > 0) {
         const firstId = resolveId(list[0]._id);
         if (firstId) {
           loadAnalysis(firstId);
@@ -943,14 +979,19 @@ export function ResumeAnalyzerPage() {
       setFile(null);
       if (fileInputRef.current) fileInputRef.current.value = '';
 
-      // Refresh history
-      await fetchAnalyses();
-
       if (aid) {
+        clearInterval(pollTimerRef.current);
+        activeIdRef.current = aid;
         setActiveId(aid);
         setActiveAnalysis(null);
         setProcessing(true);
+      }
 
+      // Refresh history and sync profile resumeUrl across SPA views without auto-selecting stale prior items
+      await fetchAnalyses({ skipAutoSelect: Boolean(aid) });
+      await refreshProfile?.();
+
+      if (aid) {
         // Trigger AI analysis
         try {
           await aiApi.analyzeResume(aid);
@@ -1137,15 +1178,92 @@ export function ResumeAnalyzerPage() {
           ) : (
             <div className="space-y-2">
               {analyses.map(a => (
-                <HistoryItem
-                  key={resolveId(a._id)}
-                  analysis={a}
-                  isActive={activeId === resolveId(a._id)}
-                  onClick={() => loadAnalysis(resolveId(a._id))}
-                />
+                <div key={resolveId(a._id)} className="flex flex-wrap items-center gap-2">
+                  <div className="flex-1 min-w-[220px]">
+                    <HistoryItem
+                      key={resolveId(a._id)}
+                      analysis={a}
+                      isActive={activeId === resolveId(a._id)}
+                      onClick={() => loadAnalysis(resolveId(a._id))}
+                    />
+                  </div>
+                  {!a.isCurrent && a.analysisStatus === 'completed' && (
+                    <button
+                      type="button"
+                      className="btn btn-outline"
+                      disabled={busyActionId === resolveId(a._id)}
+                      onClick={async () => {
+                        const targetId = resolveId(a._id);
+                        if (!targetId || busyActionId) return;
+                        setBusyActionId(targetId);
+                        setAnalysisError(null);
+                        setDeletionStatus('');
+                        try {
+                          await apiRequest('/documents/resume/' + targetId + '/current', { method: 'PUT' });
+                          setDeletionStatus('Current résumé version updated.');
+                          await Promise.all([fetchAnalyses({ skipAutoSelect: true }), refreshProfile()]);
+                        } catch (e) {
+                          setAnalysisError(e.message || 'Failed to update current résumé version.');
+                        } finally {
+                          setBusyActionId(null);
+                        }
+                      }}
+                    >
+                      Make current
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-outline"
+                    disabled={busyActionId === resolveId(a._id)}
+                    onClick={async () => {
+                      const targetId = resolveId(a._id);
+                      if (!targetId || busyActionId) return;
+                      if (!window.confirm('Remove this résumé version and request storage erasure?')) return;
+                      setBusyActionId(targetId);
+                      setAnalysisError(null);
+                      setDeletionStatus('');
+                      try {
+                        const result = await apiRequest('/documents/resume/' + targetId, { method: 'DELETE' });
+                        if (activeIdRef.current === targetId) {
+                          clearInterval(pollTimerRef.current);
+                          activeIdRef.current = null;
+                          setActiveId(null);
+                          setActiveAnalysis(null);
+                          setProcessing(false);
+                        }
+                        setDeletionStatus(result.detail || 'Résumé version removed.');
+                        await Promise.all([fetchAnalyses({ skipAutoSelect: true }), refreshProfile()]);
+                      } catch (e) {
+                        setAnalysisError(e.message || 'Failed to remove résumé version.');
+                      } finally {
+                        setBusyActionId(null);
+                      }
+                    }}
+                  >
+                    Remove version
+                  </button>
+                </div>
               ))}
             </div>
           )}
+        </div>
+      )}
+
+      {deletionStatus && (
+        <p role="status" className="text-sm px-3 py-2 rounded-lg" style={{ background: 'rgba(16,185,129,0.12)', color: 'var(--success-color)' }}>
+          {deletionStatus}
+        </p>
+      )}
+
+      {!activeId && analysisError && (
+        <div
+          role="alert"
+          className="p-4 rounded-xl text-sm flex items-center gap-2"
+          style={{ background: 'rgba(239,68,68,0.1)', color: '#ef4444', border: '1px solid rgba(239,68,68,0.3)' }}
+        >
+          <AlertCircle size={18} className="shrink-0" />
+          <span>{analysisError}</span>
         </div>
       )}
 

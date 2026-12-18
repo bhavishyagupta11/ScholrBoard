@@ -8,7 +8,7 @@ export const applicationsApi = {
   withdraw: (id) => api.post(`/applications/${id}/withdraw`, {}),
 
   /** Student: Get own application history list */
-  getMyHistory: () => api.get('/applications/my'),
+  getMyHistory: (options = {}) => api.get('/applications/my', options),
 
   /** Admin: Get registered applications for a specific drive */
   getOpportunityApplicants: (opportunityId, params = {}) => {

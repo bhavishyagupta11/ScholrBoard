@@ -9,6 +9,7 @@ import { useProfile } from '../contexts/ProfileContext.jsx';
 import { useScrollAnimation, useStaggeredAnimation } from '../hooks/useScrollAnimation.js';
 import codingApi from '../api/coding.api.js';
 import PlatformStatusBadge from '../components/developer/PlatformStatusBadge.jsx';
+import { isGithubCalendarAvailable, sanitizeSyncMessage } from '../utils/syncMessage.js';
 
 export function CodingPage() {
   const { profile, isLoading, refreshProfile } = useProfile();
@@ -112,12 +113,12 @@ export function CodingPage() {
       if (platform.action) {
         await platform.action();
       }
-      
-      await refreshProfile();
+
       setHandles((prev) => ({ ...prev, [platform.key]: '' }));
     } catch (err) {
-      setError(err.message || `Failed to sync ${platform.name}`);
+      setError(sanitizeSyncMessage(err.message) || `Failed to sync ${platform.name}`);
     } finally {
+      await refreshProfile().catch(() => {});
       setSyncing(null);
     }
   };
@@ -184,7 +185,17 @@ export function CodingPage() {
                     <div className="font-semibold">{p.name}</div>
                     <div className="text-sm subtle">{savedProfiles[p.key] ? `@${savedProfiles[p.key]}` : 'Not connected'}</div>
                   </div>
-                  {savedProfiles[p.key] && <LinkIcon size={18} style={{color:p.color}} />}
+                  <div className="flex items-center gap-2">
+                    {(p.key === 'github' || p.key === 'leetcode' || p.key === 'codeforces') && (
+                      <PlatformStatusBadge
+                        platform={p.key}
+                        connectionStatus={savedProfiles[p.key] ? 'LINKED' : 'UNLINKED'}
+                        syncStatus={profile.platformSyncStates?.[p.key]?.syncStatus}
+                        error={sanitizeSyncMessage(profile.platformSyncStates?.[p.key]?.error)}
+                      />
+                    )}
+                    {savedProfiles[p.key] && <LinkIcon size={18} style={{ color: p.color }} />}
+                  </div>
                 </div>
 
                 {isStaticLinkOnly ? (
@@ -238,7 +249,9 @@ export function CodingPage() {
                   <div className="grid grid-cols-2 gap-3 my-4">
                     <div>
                       <div className="text-sm subtle">{p.key === 'github' ? 'Impact' : 'Score'}</div>
-                      <div className="text-2xl font-bold text-brand-blue">{p.solved}</div>
+                      <div className="text-2xl font-bold text-brand-blue">
+                        {p.key === 'github' && savedProfiles.github && !isGithubCalendarAvailable(profile) ? '—' : p.solved}
+                      </div>
                     </div>
                     <div>
                       <div className="text-sm subtle">{p.key === 'github' ? 'Repos' : 'Rating'}</div>

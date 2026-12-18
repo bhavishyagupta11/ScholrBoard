@@ -53,6 +53,8 @@ const learningProgressSchema = new mongoose.Schema(
       // We strip time component when saving so this is always midnight UTC
     },
 
+    calendarZone: String,
+    sessionTimes: [Date],
     // --- Study session data ---
     totalMinutesStudied: {
       type: Number,
