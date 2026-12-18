@@ -1,6 +1,17 @@
 import { test, expect } from '@playwright/test';
 import { loginViaUI, loadTestUsers } from '../helpers/auth.js';
-import { createHiddenInputParser, consumeHiddenInputChunk, extractResetToken, verifyDashboardRecommendationsUi, navigateWithRetry, waitForPortalLoginReady, assertRoleRouteBlocked } from '../scripts/verify-staging-acceptance.mjs';
+import {
+  createHiddenInputParser,
+  consumeHiddenInputChunk,
+  extractResetToken,
+  verifyDashboardRecommendationsUi,
+  navigateWithRetry,
+  waitForPortalLoginReady,
+  assertRoleRouteBlocked,
+  runAiCoachDeloitteUiFlow,
+  runResumeVersioningUiFlow,
+  cleanupUploadedResumeIds,
+} from '../scripts/verify-staging-acceptance.mjs';
 
 const API_BASE = process.env.E2E_API_URL || 'http://localhost:5000/api';
 
@@ -853,5 +864,163 @@ test.describe('V14 Navigation Responsiveness, Fault Isolation & Developer Sync R
     expect(retries[0].code).toBe('NAV_TIMEOUT');
     await waitForPortalLoginReady(page, 'faculty', { phaseLabel: 'e2e_nav_timeout_ready' });
     expect(pageErrors).toEqual([]);
+  });
+
+  test('Extended runner helpers execute AI Coach multi-turn, HTTP 503 diagnostics, Resume versioning, withdrawal, and deduplicated cleanup in Chromium', async ({ page }) => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      await loginViaUI(page, 'student');
+
+      // Exercise runAiCoachDeloitteUiFlow with unrelated background calls + Markdown header rendering + HTTP 503 error path
+      let aiCall = 0;
+      await page.route('**/api/ai/chats', async (route) => {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true, chats: [] }) });
+      });
+      await page.route('**/api/ai/chat', async (route) => {
+        aiCall += 1;
+        if (aiCall === 1) {
+          await route.fulfill({
+            status: 200,
+            headers: { 'rndr-id': 'e2e-ai-turn1' },
+            contentType: 'application/json',
+            body: JSON.stringify({
+              success: true,
+              conversationId: 'conv-ext-helper-1',
+              response: '### Deloitte Placement Role\nYour profile aligns with **Analyst Trainee** at Deloitte.',
+            }),
+          });
+          return;
+        }
+        if (aiCall === 2) {
+          await route.fulfill({
+            status: 200,
+            headers: { 'rndr-id': 'e2e-ai-turn2' },
+            contentType: 'application/json',
+            body: JSON.stringify({
+              success: true,
+              conversationId: 'conv-ext-helper-1',
+              response: '1. Revise **DBMS normalization and SQL joins**\n2. Practice OS scheduling and REST design.',
+            }),
+          });
+          return;
+        }
+        if (aiCall === 3) {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              success: true,
+              conversationId: 'conv-ext-helper-2',
+              response: 'Initial turn ok before error test.',
+            }),
+          });
+          return;
+        }
+        await route.fulfill({
+          status: 503,
+          headers: { 'rndr-id': 'e2e-ai-503' },
+          contentType: 'application/json',
+          body: JSON.stringify({ success: false, code: 'AI_RATE_LIMITED', message: 'Busy, retry shortly.' }),
+        });
+      });
+
+      const baseOrigin = new URL(page.url()).origin;
+      const aiSummary = await runAiCoachDeloitteUiFlow(page, {
+        apiBase: API_BASE,
+        frontendUrl: baseOrigin,
+        timeoutMs: 15_000,
+      });
+      expect(aiSummary.conversationId).toBe('conv-ext-helper-1');
+
+      await page.getByRole('button', { name: 'New Chat' }).click();
+      await expect(
+        runAiCoachDeloitteUiFlow(page, {
+          apiBase: API_BASE,
+          frontendUrl: baseOrigin,
+          skipNavigate: true,
+          timeoutMs: 15_000,
+        })
+      ).rejects.toThrow(/AI Coach turn 2 returned HTTP 503.*e2e-ai-503/);
+
+      // Exercise runResumeVersioningUiFlow end-to-end (upload v1 -> upload v2 -> Make current -> Remove version -> 410 + deduplicated cleanup)
+      const ts = Date.now();
+      let listState = [];
+      let uploadSeq = 0;
+      const withdrawnServerSet = new Set();
+      await page.route('**/api/upload/resume/analyses', async (route) => {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true, analyses: listState }) });
+      });
+      await page.route('**/api/upload/resume', async (route) => {
+        if (route.request().method() !== 'POST') return route.continue();
+        uploadSeq += 1;
+        const id = `ext_res_${uploadSeq}`;
+        const fileName = `qa-v${uploadSeq}-${ts}.pdf`;
+        listState = listState.map((x) => ({ ...x, isCurrent: false }));
+        listState.unshift({ _id: id, fileName, isCurrent: true, analysisStatus: 'completed', atsScore: 80 + uploadSeq, createdAt: new Date().toISOString() });
+        await route.fulfill({ status: 201, headers: { 'rndr-id': `e2e-up-${uploadSeq}` }, contentType: 'application/json', body: JSON.stringify({ success: true, analysisId: id }) });
+      });
+      await page.route('**/api/ai/analyze-resume', async (route) => {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true, analysis: listState[0] }) });
+      });
+      await page.route('**/api/upload/resume/analyses/*', async (route) => {
+        const id = route.request().url().split('/').pop();
+        const found = listState.find((x) => x._id === id) || listState[0];
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true, analysis: found }) });
+      });
+      await page.route('**/api/documents/resume/*/current', async (route) => {
+        const id = route.request().url().split('/').slice(-2)[0];
+        listState = listState.map((x) => ({ ...x, isCurrent: x._id === id }));
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true }) });
+      });
+      await page.route(/\/api\/documents\/resume\/[^/]+$/, async (route) => {
+        if (route.request().method() !== 'DELETE') return route.continue();
+        const id = route.request().url().split('/').pop();
+        listState = listState.filter((x) => x._id !== id);
+        withdrawnServerSet.add(id);
+        await route.fulfill({ status: 202, contentType: 'application/json', body: JSON.stringify({ success: true, status: 'paused', detail: 'Withdrawal recorded' }) });
+      });
+
+      const uploadedIds = new Set();
+      const withdrawnIds = new Set();
+      const resSummary = await runResumeVersioningUiFlow(page, {
+        apiBase: API_BASE,
+        frontendUrl: baseOrigin,
+        uploadedIds,
+        withdrawnIds,
+        ts,
+        pollApiFn: async (id) => ({ json: { analysis: listState.find((x) => x._id === id) } }),
+        verify410Fn: async (ids) => {
+          for (const id of ids) expect(withdrawnServerSet.has(id)).toBe(true);
+        },
+        maxPolls: 5,
+        pollIntervalMs: 50,
+      });
+      expect(uploadedIds.size).toBe(2);
+      expect(withdrawnIds.has(resSummary.v1Id)).toBe(true);
+      expect(withdrawnIds.has(resSummary.v2Id)).toBe(true);
+
+      // Verify safety-net cleanup never issues duplicate DELETE calls for already-withdrawn uploads
+      const extraDeletes = [];
+      const cleanupResult = await cleanupUploadedResumeIds({
+        apiBase: API_BASE,
+        uploadedIds: [...uploadedIds, 'orphan_res_99'],
+        withdrawnIds,
+        token: 'e2e-token',
+        requestFn: async (_base, pathname) => {
+          extraDeletes.push(pathname);
+          return { status: 202 };
+        },
+      });
+      expect(cleanupResult.skipped).toEqual([resSummary.v1Id, resSummary.v2Id]);
+      expect(extraDeletes).toEqual(['/documents/resume/orphan_res_99']);
+
+      await page.waitForTimeout(30);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
   });
 });

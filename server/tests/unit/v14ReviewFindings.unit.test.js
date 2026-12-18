@@ -47,6 +47,9 @@ import {
   waitForPortalLoginReady,
   navigateWithRetry,
   assertRoleRouteBlocked,
+  matchApiEndpointResponse,
+  extractRenderableChatSnippet,
+  cleanupUploadedResumeIds,
 } from '../../../testing/scripts/verify-staging-acceptance.mjs';
 import {
   parseJwtPayload,
@@ -2157,5 +2160,131 @@ describe('V14 Code-Review Findings A–H Verification', () => {
       }),
       /Forbidden portal text "Admin Portal"/
     );
+  });
+
+  it('matchApiEndpointResponse, awaitResponseAcrossAction, extractRenderableChatSnippet, and cleanupUploadedResumeIds avoid Response.method misuse and duplicate cleanups', async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      // 1. Playwright Response shape has request().method() and NEVER exposes Response.method()
+      const pwResponseWithTrap = {
+        url: () => 'https://scholrboard-staging.onrender.com/api/ai/chat',
+        request: () => ({
+          method: () => 'POST',
+          postDataJSON: () => ({ message: 'follow-up', conversationId: 'conv_abc_123' }),
+        }),
+        status: () => 200,
+        headers: () => ({ 'rndr-id': 'rndr-chat-2' }),
+        json: async () => ({ success: true, response: 'Revise DBMS, OS, and SQL.' }),
+      };
+      Object.defineProperty(pwResponseWithTrap, 'method', {
+        get() {
+          throw new Error('Response.method() must never be accessed when Response.request() exists');
+        },
+      });
+
+      assert.equal(
+        matchApiEndpointResponse(pwResponseWithTrap, '/api/ai/chat', 'POST', 'https://scholrboard-staging.onrender.com/api'),
+        true
+      );
+      assert.equal(
+        matchApiEndpointResponse(pwResponseWithTrap, '/api/ai/chat', 'GET', 'https://scholrboard-staging.onrender.com/api'),
+        false
+      );
+      assert.equal(
+        matchApiEndpointResponse(pwResponseWithTrap, '/api/ai/chat', 'POST', 'https://other-origin.example.com/api'),
+        false
+      );
+
+      // Unrelated suffix / collection routes must not false-match
+      const listResponse = {
+        url: () => 'https://scholrboard-staging.onrender.com/api/upload/resume/analyses',
+        request: () => ({ method: () => 'POST' }),
+      };
+      const chatsResponse = {
+        url: () => 'https://scholrboard-staging.onrender.com/api/ai/chats',
+        request: () => ({ method: () => 'POST' }),
+      };
+      const prodChatResponse = {
+        url: () => 'https://scholrboard.onrender.com/api/ai/chat',
+        request: () => ({ method: () => 'POST' }),
+      };
+      assert.equal(matchApiEndpointResponse(listResponse, '/api/upload/resume', 'POST', 'https://scholrboard-staging.onrender.com/api'), false);
+      assert.equal(matchApiEndpointResponse(chatsResponse, '/api/ai/chat', 'POST', 'https://scholrboard-staging.onrender.com/api'), false);
+      assert.equal(matchApiEndpointResponse(prodChatResponse, '/api/ai/chat', 'POST', 'https://scholrboard-staging.onrender.com/api'), false);
+
+      // 2. awaitResponseAcrossAction skips unrelated traffic and preserves requestPostData on match
+      const fakePage = new EventEmitter();
+      fakePage.isClosed = () => false;
+      fakePage.url = () => 'https://scholr-board-staging.vercel.app/student/ai-chat';
+      fakePage.context = () => new EventEmitter();
+
+      const { matched } = await awaitResponseAcrossAction(fakePage, {
+        predicate: (r) => matchApiEndpointResponse(r, '/api/ai/chat', 'POST', 'https://scholrboard-staging.onrender.com/api'),
+        actionFn: async () => {
+          fakePage.emit('response', {
+            url: () => 'https://scholrboard-staging.onrender.com/api/ai/recommendations',
+            request: () => ({ method: () => 'GET' }),
+            status: () => 200,
+            headers: () => ({}),
+          });
+          fakePage.emit('response', chatsResponse);
+          fakePage.emit('response', pwResponseWithTrap);
+        },
+        timeoutMs: 1000,
+        phaseLabel: 'unit_ai_chat_turn_2',
+      });
+      assert.equal(matched.status, 200);
+      assert.equal(matched.requestMethod, 'POST');
+      assert.equal(matched.requestId, 'rndr-chat-2');
+      assert.deepEqual(matched.requestPostData, { message: 'follow-up', conversationId: 'conv_abc_123' });
+      assert.equal(fakePage.listenerCount('response'), 0);
+
+      // 3. Action throwing mid-flight never leaks an unhandledRejection
+      await assert.rejects(
+        () => awaitResponseAcrossAction(fakePage, {
+          predicate: (r) => matchApiEndpointResponse(r, '/api/ai/chat', 'POST', 'https://scholrboard-staging.onrender.com/api'),
+          actionFn: async () => {
+            throw new Error('click intercepted');
+          },
+          timeoutMs: 1000,
+          phaseLabel: 'unit_action_throws',
+        }),
+        /Action failed in unit_action_throws: click intercepted/
+      );
+
+      // 4. extractRenderableChatSnippet stays on a single rendered Markdown line
+      assert.equal(
+        extractRenderableChatSnippet('### Deloitte Role\n- **Analyst Trainee** in Systems Engineering'),
+        'Deloitte Role'
+      );
+      assert.equal(
+        extractRenderableChatSnippet('Focus on SQL joins, REST APIs, and System Design basics.'),
+        'Focus on SQL joins,'
+      );
+      assert.equal(extractRenderableChatSnippet(''), '');
+
+      // 5. cleanupUploadedResumeIds skips already-withdrawn IDs and deduplicates orphans
+      const deletedCalls = [];
+      const cleanupSummary = await cleanupUploadedResumeIds({
+        apiBase: 'https://scholrboard-staging.onrender.com/api',
+        uploadedIds: ['res_1', 'res_2', 'res_3', 'res_2'],
+        withdrawnIds: new Set(['res_1', 'res_2']),
+        token: 'tok-safe',
+        requestFn: async (_base, pathname, opts) => {
+          deletedCalls.push({ pathname, method: opts.method });
+          return { status: 202 };
+        },
+      });
+      assert.deepEqual(cleanupSummary.skipped, ['res_1', 'res_2']);
+      assert.deepEqual(cleanupSummary.attempted, ['res_3']);
+      assert.deepEqual(deletedCalls, [{ pathname: '/documents/resume/res_3', method: 'DELETE' }]);
+
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(unhandled.length, 0);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
   });
 });

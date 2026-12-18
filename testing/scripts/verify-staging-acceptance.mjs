@@ -376,6 +376,70 @@ const removeSafeListener = (target, event, handler) => {
  * Never leaves an unawaited Playwright waitForResponse promise that can emit an unhandledRejection
  * if the action fails or browser cleanup closes the page.
  */
+export function matchApiEndpointResponse(res, endpointPathname, expectedMethod = 'GET', apiBase = '') {
+  try {
+    const url = typeof res?.url === 'function' ? res.url() : String(res?.url || '');
+    if (!url) return false;
+    const req = typeof res?.request === 'function' ? res.request() : null;
+    const actualMethod = req
+      ? (typeof req.method === 'function' ? req.method() : req.method)
+      : (typeof res?.method === 'function' ? res.method() : res?.method);
+    if (expectedMethod && String(actualMethod || '').toUpperCase() !== String(expectedMethod).toUpperCase()) {
+      return false;
+    }
+    const parsed = new URL(url, 'https://placeholder.local');
+    if (apiBase) {
+      try {
+        const expectedOrigin = new URL(apiBase).origin;
+        if (/^https?:/i.test(url) && parsed.origin !== expectedOrigin) {
+          return false;
+        }
+      } catch {
+        // Ignore unparseable apiBase in unit stubs
+      }
+    }
+    const target = endpointPathname.startsWith('/') ? endpointPathname : `/${endpointPathname}`;
+    return parsed.pathname === target || parsed.pathname.endsWith(target);
+  } catch {
+    return false;
+  }
+}
+
+export function extractRenderableChatSnippet(markdownText) {
+  const lines = String(markdownText || '')
+    .split(/\r?\n/)
+    .map((line) => line
+      .replace(/^\s{0,3}(?:#{1,6}\s+|[-*+]\s+|\d+\.\s+|>\s?)/, '')
+      .replace(/[*_#`>~|[\]()]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim())
+    .filter(Boolean);
+  if (lines.length === 0) return '';
+  const preferred = lines.find((line) => line.length >= 12 && line.split(' ').length >= 2) || lines[0];
+  return preferred.split(' ').slice(0, 4).join(' ');
+}
+
+export async function cleanupUploadedResumeIds({
+  apiBase,
+  uploadedIds,
+  withdrawnIds = new Set(),
+  token,
+  requestFn = apiCall,
+} = {}) {
+  const uniqueIds = [...new Set(Array.isArray(uploadedIds) ? uploadedIds : [...(uploadedIds || [])])].filter(Boolean);
+  const attempted = [];
+  const skipped = [];
+  for (const id of uniqueIds) {
+    if (withdrawnIds.has(id)) {
+      skipped.push(id);
+      continue;
+    }
+    attempted.push(id);
+    await requestFn(apiBase, `/documents/resume/${id}`, { method: 'DELETE', token }).catch(() => {});
+  }
+  return { attempted, skipped };
+}
+
 export async function awaitResponseAcrossAction(page, {
   predicate,
   actionFn,
@@ -414,6 +478,23 @@ export async function awaitResponseAcrossAction(page, {
     const status = typeof res.status === 'function' ? res.status() : res.status;
     const headers = typeof res.headers === 'function' ? res.headers() : {};
     const requestId = headers['rndr-id'] || headers['x-request-id'] || 'none';
+    const req = typeof res.request === 'function' ? res.request() : null;
+    const requestMethod = req
+      ? (typeof req.method === 'function' ? req.method() : req.method)
+      : (typeof res.method === 'function' ? res.method() : res.method);
+    let requestPostData = null;
+    try {
+      if (req && typeof req.postDataJSON === 'function') {
+        requestPostData = req.postDataJSON();
+      } else if (req && typeof req.postData === 'function') {
+        const rawPost = req.postData();
+        requestPostData = rawPost ? JSON.parse(rawPost) : null;
+      } else if (res.requestPostData !== undefined) {
+        requestPostData = res.requestPostData;
+      }
+    } catch {
+      requestPostData = null;
+    }
     const jsonPromise = typeof res.json === 'function'
       ? Promise.resolve().then(() => res.json()).catch(() => null)
       : Promise.resolve(res.body ?? null);
@@ -421,6 +502,8 @@ export async function awaitResponseAcrossAction(page, {
       status,
       headers,
       requestId,
+      requestMethod,
+      requestPostData,
       jsonPromise,
       url: typeof res.url === 'function' ? res.url() : '',
     };
@@ -526,15 +609,7 @@ export async function verifyDashboardRecommendationsUi(page, triggerNavigationFn
     phaseLabel = 'student_dashboard_recommendations',
   } = options;
 
-  const isRecsResponse = (r) => {
-    try {
-      const url = typeof r.url === 'function' ? r.url() : String(r.url || '');
-      const method = typeof r.request === 'function' ? r.request()?.method?.() : r.method;
-      return method === 'GET' && new URL(url, 'https://placeholder.local').pathname.endsWith('/api/ai/recommendations');
-    } catch {
-      return false;
-    }
-  };
+  const isRecsResponse = (r) => matchApiEndpointResponse(r, '/api/ai/recommendations', 'GET');
 
   const getRecsCard = () => page.locator('.card').filter({ hasText: 'AI Smart Suggestions' }).first();
 
@@ -1446,6 +1521,35 @@ export async function runPasswordResetAcceptance({
   return result;
 }
 
+async function submitPortalLogin(page, {
+  portalRole,
+  email,
+  password,
+  apiBase,
+  expectedPrefix,
+  phaseLabel,
+  markStateChangingAction = null,
+}) {
+  await page.locator(`#${portalRole}-login-email`).fill(email);
+  await page.locator(`#${portalRole}-login-password`).fill(password);
+  markStateChangingAction?.();
+  const { matched } = await awaitResponseAcrossAction(page, {
+    predicate: (r) => matchApiEndpointResponse(r, '/api/auth/login', 'POST', apiBase),
+    actionFn: () => page.getByRole('button', { name: 'Sign in' }).click(),
+    timeoutMs: 30_000,
+    phaseLabel: `${phaseLabel}_auth_submit`,
+  });
+  if (matched.status !== 200) {
+    const body = await matched.jsonPromise;
+    const safe = sanitizeApiBody(body);
+    throw new Error(
+      `Portal login (${portalRole}) failed in ${phaseLabel}: HTTP ${matched.status} `
+      + `(requestId=${matched.requestId}, code=${safe.code || 'none'}, message=${JSON.stringify(safe.message)})`
+    );
+  }
+  await page.waitForURL((u) => u.pathname.startsWith(expectedPrefix), { timeout: 25_000 });
+}
+
 export async function runStep7PortalUiAcceptance({
   apiBase,
   frontendUrl,
@@ -1488,31 +1592,45 @@ export async function runStep7PortalUiAcceptance({
       try {
         await navigateWithRetry(page, `${frontendUrl}/login/faculty`, { phaseLabel: 'step_7_faculty_login', onRetry: onNavRetry });
         await waitForPortalLoginReady(page, 'faculty', { phaseLabel: 'step_7_faculty_login_ready' });
-        await page.locator('#faculty-login-email').fill(advisorEmail);
-        await page.locator('#faculty-login-password').fill(advisorPass);
-        markStateChangingAction();
-        await page.getByRole('button', { name: 'Sign in' }).click();
-        await page.waitForURL((u) => u.pathname.startsWith('/faculty'), { timeout: 25_000 });
+        await submitPortalLogin(page, {
+          portalRole: 'faculty',
+          email: advisorEmail,
+          password: advisorPass,
+          apiBase,
+          expectedPrefix: '/faculty',
+          phaseLabel: 'step_7_faculty_login',
+          markStateChangingAction,
+        });
         await navigateWithRetry(page, `${frontendUrl}/faculty/od-approvals`, { phaseLabel: 'step_7_faculty_od', onRetry: onNavRetry });
         await page.getByRole('heading', { name: 'On-Duty (OD) Approvals' }).waitFor({ state: 'visible', timeout: 15_000 });
 
         await page.evaluate(() => localStorage.clear());
         await navigateWithRetry(page, `${frontendUrl}/login/admin`, { phaseLabel: 'step_7_admin_login', onRetry: onNavRetry });
         await waitForPortalLoginReady(page, 'admin', { phaseLabel: 'step_7_admin_login_ready' });
-        await page.locator('#admin-login-email').fill(adminEmail);
-        await page.locator('#admin-login-password').fill(adminPass);
-        await page.getByRole('button', { name: 'Sign in' }).click();
-        await page.waitForURL((u) => u.pathname.startsWith('/admin'), { timeout: 25_000 });
+        await submitPortalLogin(page, {
+          portalRole: 'admin',
+          email: adminEmail,
+          password: adminPass,
+          apiBase,
+          expectedPrefix: '/admin',
+          phaseLabel: 'step_7_admin_login',
+          markStateChangingAction,
+        });
         await navigateWithRetry(page, `${frontendUrl}/admin/support`, { phaseLabel: 'step_7_admin_support', onRetry: onNavRetry });
         await page.getByRole('heading', { name: /Support Management/i }).waitFor({ state: 'visible', timeout: 15_000 });
 
         await page.evaluate(() => localStorage.clear());
         await navigateWithRetry(page, `${frontendUrl}/login/student`, { phaseLabel: 'step_7_student_login', onRetry: onNavRetry });
         await waitForPortalLoginReady(page, 'student', { phaseLabel: 'step_7_student_login_ready' });
-        await page.locator('#student-login-email').fill(studentEmail);
-        await page.locator('#student-login-password').fill(studentPass);
-        await page.getByRole('button', { name: 'Sign in' }).click();
-        await page.waitForURL((u) => u.pathname.startsWith('/student'), { timeout: 25_000 });
+        await submitPortalLogin(page, {
+          portalRole: 'student',
+          email: studentEmail,
+          password: studentPass,
+          apiBase,
+          expectedPrefix: '/student',
+          phaseLabel: 'step_7_student_login',
+          markStateChangingAction,
+        });
         const hasToken = await page.evaluate(() => Boolean(localStorage.getItem('scholrmind_token')));
         assert(hasToken, 'Student UI login did not persist auth token in localStorage');
 
@@ -1571,6 +1689,239 @@ export function buildSyntheticPdfBuffer(bodyText) {
   return Buffer.from(pdf, 'utf8');
 }
 
+export async function runAiCoachDeloitteUiFlow(page, {
+  apiBase,
+  frontendUrl = '',
+  onNavRetry = null,
+  markStateChangingAction = null,
+  skipNavigate = false,
+  timeoutMs = 65_000,
+} = {}) {
+  if (!skipNavigate) {
+    await navigateWithRetry(page, `${frontendUrl}/student/ai-chat`, { phaseLabel: 'ext_ai_coach', onRetry: onNavRetry });
+  }
+  await page.locator('h1', { hasText: 'AI Coach' }).waitFor({ state: 'visible', timeout: 15_000 });
+  const chatInput = page.getByPlaceholder('Ask your AI coach anything...');
+
+  markStateChangingAction?.();
+  const { matched: turn1Matched } = await awaitResponseAcrossAction(page, {
+    predicate: (r) => matchApiEndpointResponse(r, '/api/ai/chat', 'POST', apiBase),
+    actionFn: async () => {
+      await chatInput.fill('do you know i got placement in Deloitte and if you know tell me my role?');
+      await page.locator('form button[type="submit"]').click();
+    },
+    timeoutMs,
+    phaseLabel: 'ext_ai_coach_turn_1',
+  });
+  const turn1Json = await turn1Matched.jsonPromise;
+  if (turn1Matched.status !== 200) {
+    const safe = sanitizeApiBody(turn1Json);
+    throw new Error(
+      `AI Coach turn 1 returned HTTP ${turn1Matched.status} `
+      + `(requestId=${turn1Matched.requestId}, code=${safe.code || 'none'}, message=${JSON.stringify(safe.message)})`
+    );
+  }
+  assert(Boolean(turn1Json?.conversationId && turn1Json?.response), 'AI Coach turn 1 missing conversationId/response');
+  await page.locator('input[placeholder="Ask your AI coach anything..."]:not([disabled])').waitFor({ state: 'visible', timeout: 15_000 });
+  assert((await page.locator('[role="alert"]').count()) === 0, 'AI Coach turn 1 rendered unexpected error alert');
+  const turn1Snippet = extractRenderableChatSnippet(turn1Json.response);
+  if (turn1Snippet.length >= 4) {
+    await page.getByText(turn1Snippet).first().waitFor({ state: 'visible', timeout: 10_000 });
+  }
+
+  markStateChangingAction?.();
+  const { matched: turn2Matched } = await awaitResponseAcrossAction(page, {
+    predicate: (r) => matchApiEndpointResponse(r, '/api/ai/chat', 'POST', apiBase),
+    actionFn: async () => {
+      await chatInput.fill('Based on that Deloitte role and my profile, what three topics should I revise this week?');
+      await page.locator('form button[type="submit"]').click();
+    },
+    timeoutMs,
+    phaseLabel: 'ext_ai_coach_turn_2',
+  });
+  const turn2Json = await turn2Matched.jsonPromise;
+  if (turn2Matched.status !== 200) {
+    const safe = sanitizeApiBody(turn2Json);
+    throw new Error(
+      `AI Coach turn 2 returned HTTP ${turn2Matched.status} `
+      + `(requestId=${turn2Matched.requestId}, code=${safe.code || 'none'}, message=${JSON.stringify(safe.message)})`
+    );
+  }
+  assert(
+    turn2Matched.requestPostData?.conversationId === turn1Json.conversationId,
+    `AI Coach turn 2 did not send preserved conversationId (expected ${turn1Json.conversationId}, got ${turn2Matched.requestPostData?.conversationId || 'null'})`
+  );
+  assert(Boolean(turn2Json?.response), 'AI Coach turn 2 missing response');
+  await page.locator('input[placeholder="Ask your AI coach anything..."]:not([disabled])').waitFor({ state: 'visible', timeout: 15_000 });
+  assert((await page.locator('[role="alert"]').count()) === 0, 'AI Coach turn 2 rendered unexpected error alert');
+  const turn2Snippet = extractRenderableChatSnippet(turn2Json.response);
+  if (turn2Snippet.length >= 4) {
+    await page.getByText(turn2Snippet).first().waitFor({ state: 'visible', timeout: 10_000 });
+  }
+
+  return {
+    conversationId: turn1Json.conversationId,
+    turn1RequestId: turn1Matched.requestId,
+    turn2RequestId: turn2Matched.requestId,
+  };
+}
+
+export async function runResumeVersioningUiFlow(page, {
+  apiBase,
+  frontendUrl = '',
+  studentToken = '',
+  uploadedIds = new Set(),
+  withdrawnIds = new Set(),
+  ts = Date.now(),
+  onNavRetry = null,
+  markStateChangingAction = null,
+  pollApiFn = null,
+  verify410Fn = null,
+  maxPolls = 30,
+  pollIntervalMs = 2500,
+  skipNavigate = false,
+} = {}) {
+  if (!skipNavigate) {
+    await navigateWithRetry(page, `${frontendUrl}/student/resume`, { phaseLabel: 'ext_resume_page', onRetry: onNavRetry });
+  }
+  await page.locator('h1', { hasText: 'Resume Analyzer' }).waitFor({ state: 'visible', timeout: 15_000 });
+
+  const resumeRowForFile = (targetName) =>
+    page.locator('div.flex-wrap')
+      .filter({ has: page.locator('button', { hasText: targetName }) })
+      .filter({ has: page.getByRole('button', { name: 'Remove version' }) })
+      .last();
+
+  const effectivePoll = pollApiFn || ((analysisId) => apiCall(apiBase, `/upload/resume/analyses/${analysisId}`, { token: studentToken }));
+  const onDialog = (d) => {
+    Promise.resolve(d.accept()).catch(() => {});
+  };
+  addSafeListener(page, 'dialog', onDialog);
+
+  try {
+    const uploadAndWaitCompleted = async (fileName, pdfText) => {
+      markStateChangingAction?.();
+      const { matched: upMatched } = await awaitResponseAcrossAction(page, {
+        predicate: (r) => matchApiEndpointResponse(r, '/api/upload/resume', 'POST', apiBase),
+        actionFn: async () => {
+          await page.locator('input[type="file"]').setInputFiles({
+            name: fileName,
+            mimeType: 'application/pdf',
+            buffer: buildSyntheticPdfBuffer(pdfText),
+          });
+          await page.getByRole('button', { name: /Analyze Resume with AI/i }).click();
+        },
+        timeoutMs: 30_000,
+        phaseLabel: `ext_resume_upload_${fileName}`,
+      });
+      const upJson = await upMatched.jsonPromise;
+      if (upMatched.status !== 201) {
+        const safe = sanitizeApiBody(upJson);
+        throw new Error(
+          `Resume upload ${fileName} returned HTTP ${upMatched.status} `
+          + `(requestId=${upMatched.requestId}, code=${safe.code || 'none'}, message=${JSON.stringify(safe.message)})`
+        );
+      }
+      const { analysisId } = upJson || {};
+      assert(Boolean(analysisId), `Resume upload ${fileName} missing analysisId`);
+      uploadedIds.add(analysisId);
+
+      let completed = false;
+      let lastStatus = 'unknown';
+      for (let i = 0; i < maxPolls; i++) {
+        const check = await effectivePoll(analysisId);
+        const status = check?.json?.analysis?.analysisStatus || check?.analysis?.analysisStatus || 'unknown';
+        lastStatus = status;
+        if (status === 'completed') {
+          completed = true;
+          break;
+        }
+        if (status === 'failed') {
+          const errMsg = check?.json?.analysis?.analysisError || check?.analysis?.analysisError || 'unknown';
+          throw new Error(`Staging AI resume analysis failed for ${fileName}: ${errMsg}`);
+        }
+        if (i < maxPolls - 1 && pollIntervalMs > 0) {
+          await new Promise((r) => setTimeout(r, pollIntervalMs));
+        }
+      }
+      assert(
+        completed,
+        `Staging AI resume analysis timed out for ${fileName} (${analysisId}) after ${maxPolls} polls (lastStatus=${lastStatus})`
+      );
+      const doneRow = page.locator('button', { hasText: fileName }).first();
+      await doneRow.getByText('Analyzed', { exact: true }).waitFor({ state: 'visible', timeout: 20_000 });
+      return analysisId;
+    };
+
+    const v1Name = `qa-v1-${ts}.pdf`;
+    const v2Name = `qa-v2-${ts}.pdf`;
+    const v1Id = await uploadAndWaitCompleted(v1Name, 'QA Software Engineer Resume V1 Python JavaScript React MongoDB Experience Projects Education Summary Skills Contact');
+    const v2Id = await uploadAndWaitCompleted(v2Name, 'QA Software Engineer Resume V2 Distributed Systems NodeJS React PostgreSQL Docker Kubernetes Experience Projects Education Skills');
+
+    // Confirm v2 became Current automatically and Make current switches back to v1 cleanly
+    const v1RowWrapper = resumeRowForFile(v1Name);
+    const makeCurrentBtn = v1RowWrapper.getByRole('button', { name: 'Make current' });
+    await makeCurrentBtn.waitFor({ state: 'visible', timeout: 15_000 });
+    markStateChangingAction?.();
+    const { matched: makeCurrentMatched } = await awaitResponseAcrossAction(page, {
+      predicate: (r) => matchApiEndpointResponse(r, `/api/documents/resume/${v1Id}/current`, 'PUT', apiBase),
+      actionFn: () => makeCurrentBtn.click(),
+      timeoutMs: 30_000,
+      phaseLabel: 'ext_resume_make_current',
+    });
+    const makeCurrentJson = await makeCurrentMatched.jsonPromise;
+    if (makeCurrentMatched.status !== 200) {
+      const safe = sanitizeApiBody(makeCurrentJson);
+      throw new Error(
+        `Make current for ${v1Name} returned HTTP ${makeCurrentMatched.status} `
+        + `(requestId=${makeCurrentMatched.requestId}, code=${safe.code || 'none'}, message=${JSON.stringify(safe.message)})`
+      );
+    }
+    await page.getByText('Current résumé version updated.').waitFor({ state: 'visible', timeout: 15_000 });
+    await page.locator('button', { hasText: v1Name }).first().getByText('Current', { exact: true }).waitFor({ state: 'visible', timeout: 10_000 });
+
+    // Withdraw both temporary synthetic uploads via UI & verify HTTP 200/202 + HTTP 410 afterwards
+    for (const [targetName, targetId] of [[v2Name, v2Id], [v1Name, v1Id]]) {
+      const row = resumeRowForFile(targetName);
+      const removeBtn = row.getByRole('button', { name: 'Remove version' });
+      await removeBtn.waitFor({ state: 'visible', timeout: 10_000 });
+      markStateChangingAction?.();
+      const { matched: delMatched } = await awaitResponseAcrossAction(page, {
+        predicate: (r) => matchApiEndpointResponse(r, `/api/documents/resume/${targetId}`, 'DELETE', apiBase),
+        actionFn: () => removeBtn.click(),
+        timeoutMs: 30_000,
+        phaseLabel: `ext_resume_withdraw_${targetName}`,
+      });
+      const delJson = await delMatched.jsonPromise;
+      if (delMatched.status !== 200 && delMatched.status !== 202) {
+        const safe = sanitizeApiBody(delJson);
+        throw new Error(
+          `Remove version for ${targetName} returned HTTP ${delMatched.status} `
+          + `(requestId=${delMatched.requestId}, code=${safe.code || 'none'}, message=${JSON.stringify(safe.message)})`
+        );
+      }
+      assert(delJson?.success === true && delJson?.status !== 'held', `Unexpected withdrawal state for ${targetName}: ${JSON.stringify(delJson?.status)}`);
+      withdrawnIds.add(targetId);
+      await page.locator('button', { hasText: targetName }).waitFor({ state: 'detached', timeout: 15_000 });
+    }
+
+    if (verify410Fn) {
+      await verify410Fn([v1Id, v2Id]);
+    } else if (studentToken) {
+      for (const withdrawnId of [v1Id, v2Id]) {
+        const viewCheck = await apiCall(apiBase, `/upload/resume/view/${withdrawnId}`, { token: studentToken });
+        assertApiStatus(viewCheck, 410, `Withdrawn synthetic QA resume ${withdrawnId} view endpoint did not return 410`);
+        const signedCheck = await apiCall(apiBase, `/upload/resume/signed-url/${withdrawnId}`, { token: studentToken });
+        assertApiStatus(signedCheck, 410, `Withdrawn synthetic QA resume ${withdrawnId} signed-url endpoint did not return 410`);
+      }
+    }
+
+    return { v1Id, v2Id };
+  } finally {
+    removeSafeListener(page, 'dialog', onDialog);
+  }
+}
+
 export async function runExtendedUiAcceptance({
   apiBase,
   frontendUrl,
@@ -1582,7 +1933,8 @@ export async function runExtendedUiAcceptance({
   ts = Date.now(),
 }) {
   const retryEvents = [];
-  const uploadedIds = [];
+  const uploadedIds = new Set();
+  const withdrawnIds = new Set();
   const studentSession = await loginRole(apiBase, studentEmail, studentPass, 'student');
   const coordSession = await loginRole(apiBase, coordinatorEmail, coordinatorPass, 'faculty');
   assert(
@@ -1638,11 +1990,15 @@ export async function runExtendedUiAcceptance({
           // 1. Coordinator browser flow + OD routing + RBAC check
           await navigateWithRetry(page, `${frontendUrl}/login/faculty`, { phaseLabel: 'ext_coordinator_login', onRetry: onNavRetry });
           await waitForPortalLoginReady(page, 'faculty', { phaseLabel: 'ext_coordinator_login_ready' });
-          await page.locator('#faculty-login-email').fill(coordinatorEmail);
-          await page.locator('#faculty-login-password').fill(coordinatorPass);
-          markStateChangingAction();
-          await page.getByRole('button', { name: 'Sign in' }).click();
-          await page.waitForURL((u) => u.pathname.startsWith('/faculty'), { timeout: 25_000 });
+          await submitPortalLogin(page, {
+            portalRole: 'faculty',
+            email: coordinatorEmail,
+            password: coordinatorPass,
+            apiBase,
+            expectedPrefix: '/faculty',
+            phaseLabel: 'ext_coordinator_login',
+            markStateChangingAction,
+          });
           await page.locator('h1', { hasText: 'Department Coordinator Portal' }).waitFor({ state: 'visible', timeout: 15_000 });
           assert(coordinatorAdvisorCalls.length === 0, `Coordinator dashboard triggered advisor-only requests: ${coordinatorAdvisorCalls.join(', ')}`);
 
@@ -1699,103 +2055,35 @@ export async function runExtendedUiAcceptance({
           await page.evaluate(() => localStorage.clear());
           await navigateWithRetry(page, `${frontendUrl}/login/student`, { phaseLabel: 'ext_student_login', onRetry: onNavRetry });
           await waitForPortalLoginReady(page, 'student', { phaseLabel: 'ext_student_login_ready' });
-          await page.locator('#student-login-email').fill(studentEmail);
-          await page.locator('#student-login-password').fill(studentPass);
-          markStateChangingAction();
-          await page.getByRole('button', { name: 'Sign in' }).click();
-          await page.waitForURL((u) => u.pathname.startsWith('/student'), { timeout: 25_000 });
+          await submitPortalLogin(page, {
+            portalRole: 'student',
+            email: studentEmail,
+            password: studentPass,
+            apiBase,
+            expectedPrefix: '/student',
+            phaseLabel: 'ext_student_login',
+            markStateChangingAction,
+          });
 
-          await navigateWithRetry(page, `${frontendUrl}/student/ai-chat`, { phaseLabel: 'ext_ai_coach', onRetry: onNavRetry });
-          await page.locator('h1', { hasText: 'AI Coach' }).waitFor({ state: 'visible', timeout: 15_000 });
-          const chatInput = page.getByPlaceholder('Ask your AI coach anything...');
-
-          markStateChangingAction();
-          const chatTurn1P = page.waitForResponse((r) => r.url().includes('/api/ai/chat') && r.request().method() === 'POST', { timeout: 65_000 });
-          await chatInput.fill('do you know i got placement in Deloitte and if you know tell me my role?');
-          await page.locator('form button[type="submit"]').click();
-          const chatTurn1Res = await chatTurn1P;
-          assert(chatTurn1Res.status() === 200, `AI Coach turn 1 returned HTTP ${chatTurn1Res.status()}`);
-          const chatTurn1Json = await chatTurn1Res.json();
-          assert(Boolean(chatTurn1Json.conversationId && chatTurn1Json.response), 'AI Coach turn 1 missing conversationId/response');
-          const turn1Words = String(chatTurn1Json.response).replace(/[*_#`>~|[\]()]+/g, ' ').replace(/\s+/g, ' ').trim().split(' ').slice(0, 4).join(' ');
-          if (turn1Words.length >= 4) {
-            await page.getByText(turn1Words).first().waitFor({ state: 'visible', timeout: 10_000 });
-          }
-
-          const chatTurn2ReqP = page.waitForRequest((r) => r.url().includes('/api/ai/chat') && r.method() === 'POST', { timeout: 20_000 });
-          const chatTurn2ResP = page.waitForResponse((r) => r.url().includes('/api/ai/chat') && r.method() === 'POST', { timeout: 65_000 });
-          await chatInput.fill('Based on that Deloitte role and my profile, what three topics should I revise this week?');
-          await page.locator('form button[type="submit"]').click();
-          const chatTurn2Req = await chatTurn2ReqP;
-          const chatTurn2Res = await chatTurn2ResP;
-          const turn2Body = chatTurn2Req.postDataJSON();
-          assert(turn2Body?.conversationId === chatTurn1Json.conversationId, 'AI Coach turn 2 did not send preserved conversationId');
-          assert(chatTurn2Res.status() === 200, `AI Coach turn 2 returned HTTP ${chatTurn2Res.status()}`);
-          const chatTurn2Json = await chatTurn2Res.json();
-          assert(Boolean(chatTurn2Json.response), 'AI Coach turn 2 missing response');
-          const turn2Words = String(chatTurn2Json.response).replace(/[*_#`>~|[\]()]+/g, ' ').replace(/\s+/g, ' ').trim().split(' ').slice(0, 4).join(' ');
-          if (turn2Words.length >= 4) {
-            await page.getByText(turn2Words).first().waitFor({ state: 'visible', timeout: 10_000 });
-          }
+          await runAiCoachDeloitteUiFlow(page, {
+            apiBase,
+            frontendUrl,
+            onNavRetry,
+            markStateChangingAction,
+          });
           logStepPass('ext-ai-coach', 'AI Coach Deloitte HCE + multi-turn contextual follow-up verified on staging');
 
           // 3. Resume upload, replacement, version switching & withdrawal cleanup (410)
-          await navigateWithRetry(page, `${frontendUrl}/student/resume`, { phaseLabel: 'ext_resume_page', onRetry: onNavRetry });
-          await page.locator('h1', { hasText: 'Resume Analyzer' }).waitFor({ state: 'visible', timeout: 15_000 });
-
-          const uploadAndWaitCompleted = async (fileName, pdfText) => {
-            const upP = page.waitForResponse((r) => r.url().includes('/api/upload/resume') && r.request().method() === 'POST', { timeout: 30_000 });
-            await page.locator('input[type="file"]').setInputFiles({
-              name: fileName,
-              mimeType: 'application/pdf',
-              buffer: buildSyntheticPdfBuffer(pdfText),
-            });
-            await page.getByRole('button', { name: /Analyze Resume with AI/i }).click();
-            const upRes = await upP;
-            assert(upRes.status() === 201, `Resume upload ${fileName} returned HTTP ${upRes.status()}`);
-            const { analysisId } = await upRes.json();
-            assert(Boolean(analysisId), `Resume upload ${fileName} missing analysisId`);
-            uploadedIds.push(analysisId);
-
-            // Wait until analysis completes (poll backend status rather than racing fixed sleeps)
-            for (let i = 0; i < 30; i++) {
-              const check = await apiCall(apiBase, `/upload/resume/analyses/${analysisId}`, { token: studentSession.token });
-              if (check.json?.analysis?.analysisStatus === 'completed') break;
-              if (check.json?.analysis?.analysisStatus === 'failed') {
-                throw new Error(`Staging AI resume analysis failed for ${fileName}: ${check.json.analysis.analysisError}`);
-              }
-              await new Promise((r) => setTimeout(r, 2500));
-            }
-            const doneRow = page.locator('button', { hasText: fileName }).first();
-            await doneRow.getByText('Analyzed', { exact: true }).waitFor({ state: 'visible', timeout: 20_000 });
-            return analysisId;
-          };
-
-          const v1Name = `qa-v1-${ts}.pdf`;
-          const v2Name = `qa-v2-${ts}.pdf`;
-          const v1Id = await uploadAndWaitCompleted(v1Name, 'QA Software Engineer Resume V1 Python JavaScript React MongoDB Experience Projects Education Summary Skills Contact');
-          const v2Id = await uploadAndWaitCompleted(v2Name, 'QA Software Engineer Resume V2 Distributed Systems NodeJS React PostgreSQL Docker Kubernetes Experience Projects Education Skills');
-
-          // Confirm v2 became Current automatically and Make current sits on v1 row
-          const v1RowWrapper = page.locator('div.flex-wrap', { hasText: v1Name }).first();
-          await v1RowWrapper.getByRole('button', { name: 'Make current' }).click();
-          await page.getByText('Current résumé version updated.').waitFor({ state: 'visible', timeout: 15_000 });
-          await page.locator('button', { hasText: v1Name }).first().getByText('Current', { exact: true }).waitFor({ state: 'visible', timeout: 10_000 });
-
-          // Withdraw both temporary synthetic uploads via UI & verify HTTP 410 afterwards
-          page.on('dialog', (d) => d.accept());
-          for (const targetName of [v2Name, v1Name]) {
-            const row = page.locator('div.flex-wrap', { hasText: targetName }).first();
-            await row.getByRole('button', { name: 'Remove version' }).click();
-            await row.waitFor({ state: 'detached', timeout: 15_000 });
-          }
-
-          for (const withdrawnId of [v1Id, v2Id]) {
-            const viewCheck = await apiCall(apiBase, `/upload/resume/view/${withdrawnId}`, { token: studentSession.token });
-            assertApiStatus(viewCheck, 410, `Withdrawn synthetic QA resume ${withdrawnId} view endpoint did not return 410`);
-            const signedCheck = await apiCall(apiBase, `/upload/resume/signed-url/${withdrawnId}`, { token: studentSession.token });
-            assertApiStatus(signedCheck, 410, `Withdrawn synthetic QA resume ${withdrawnId} signed-url endpoint did not return 410`);
-          }
+          await runResumeVersioningUiFlow(page, {
+            apiBase,
+            frontendUrl,
+            studentToken: studentSession.token,
+            uploadedIds,
+            withdrawnIds,
+            ts,
+            onNavRetry,
+            markStateChangingAction,
+          });
           logStepPass('ext-resume', 'Resume upload, replacement, Make current switch, withdrawal, and 410 enforcement verified on staging');
 
           return { sawStagingApi: sawStg, sawProdApi: sawPrd, uiErrors: errors, uiApiFailures: apiFailures };
@@ -1809,12 +2097,15 @@ export async function runExtendedUiAcceptance({
       result.sawStagingApi && !result.sawProdApi && result.uiErrors.length === 0 && result.uiApiFailures.length === 0,
       `Extended QA UI check failed (staging=${result.sawStagingApi}, prod=${result.sawProdApi}, pageErrors=${result.uiErrors.length}, apiFailures=${JSON.stringify(result.uiApiFailures)})`
     );
-    return { ...result, uploadedIds, retryEvents };
+    return { ...result, uploadedIds: [...uploadedIds], withdrawnIds: [...withdrawnIds], retryEvents };
   } finally {
-    // Cleanup safety net so no synthetic QA uploads linger on interruption
-    for (const id of uploadedIds) {
-      await apiCall(apiBase, `/documents/resume/${id}`, { method: 'DELETE', token: studentSession.token }).catch(() => {});
-    }
+    // Cleanup safety net only for uploads not already withdrawn cleanly via UI
+    await cleanupUploadedResumeIds({
+      apiBase,
+      uploadedIds,
+      withdrawnIds,
+      token: studentSession.token,
+    });
   }
 }
 
