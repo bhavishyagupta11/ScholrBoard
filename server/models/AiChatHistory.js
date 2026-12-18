@@ -89,7 +89,7 @@ const aiChatHistorySchema = new mongoose.Schema(
     // --- AI model used (future-proofing for multi-model support) ---
     modelUsed: {
       type: String,
-      default: 'gemini-2.5-flash',
+      default: 'gemini-3.8-flash',
     },
 
     // --- Stats ---

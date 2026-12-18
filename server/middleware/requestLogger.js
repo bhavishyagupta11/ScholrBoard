@@ -43,6 +43,7 @@ const requestLogger = (req, res, next) => {
 
   res.on('finish', () => {
     const durationMs = Date.now() - start;
+    const requestId = req.headers['rndr-id'] || req.headers['x-request-id'] || null;
     const entry = {
       timestamp: new Date().toISOString(),
       method: req.method,
@@ -50,6 +51,7 @@ const requestLogger = (req, res, next) => {
       status: res.statusCode,
       durationMs,
       ip: req.ip,
+      requestId,
       userId: req.user?._id?.toString() || null,
     };
 

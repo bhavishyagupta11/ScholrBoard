@@ -2114,9 +2114,11 @@ export async function runAcceptance() {
   const recommendationsOnly = process.argv.includes('--recommendations-only');
   const uiOnly = process.argv.includes('--ui-only');
   const extendedUiOnly = process.argv.includes('--extended-ui-only');
-  const activeTargetedModes = [resetOnly, recommendationsOnly, uiOnly, extendedUiOnly].filter(Boolean);
+  const aiCoachOnly = process.argv.includes('--ai-coach-only');
+  const resumeOnly = process.argv.includes('--resume-only');
+  const activeTargetedModes = [resetOnly, recommendationsOnly, uiOnly, extendedUiOnly, aiCoachOnly, resumeOnly].filter(Boolean);
   if (activeTargetedModes.length > 1) {
-    throw new Error('Specify only one targeted mode flag (--ui-only, --extended-ui-only, --reset-only, or --recommendations-only)');
+    throw new Error('Specify only one targeted mode flag (--ui-only, --extended-ui-only, --ai-coach-only, --resume-only, --reset-only, or --recommendations-only)');
   }
   const triggerReset = process.argv.includes('--trigger-reset') || process.argv.includes('--interactive-reset') || resetOnly;
   const interactiveReset = process.argv.includes('--interactive-reset') || (resetOnly && process.stdin.isTTY);
@@ -2136,7 +2138,7 @@ export async function runAcceptance() {
   const advisorPass = process.env.QA_ADVISOR_PASSWORD || sharedPass;
   const coordinatorPass = process.env.QA_COORDINATOR_PASSWORD || sharedPass;
 
-  const requiredCreds = (resetOnly || recommendationsOnly)
+  const requiredCreds = (resetOnly || recommendationsOnly || aiCoachOnly || resumeOnly)
     ? { studentEmail, studentPass }
     : extendedUiOnly
       ? { coordinatorEmail, studentEmail, coordinatorPass, studentPass }
@@ -2148,9 +2150,116 @@ export async function runAcceptance() {
   }
 
   const ts = Date.now();
-  const report = { ts, mode: resetOnly ? 'reset-only' : recommendationsOnly ? 'recommendations-only' : uiOnly ? 'ui-only' : extendedUiOnly ? 'extended-ui-only' : 'full', checks: {} };
+  const modeName = resetOnly
+    ? 'reset-only'
+    : recommendationsOnly
+      ? 'recommendations-only'
+      : uiOnly
+        ? 'ui-only'
+        : extendedUiOnly
+          ? 'extended-ui-only'
+          : aiCoachOnly
+            ? 'ai-coach-only'
+            : resumeOnly
+              ? 'resume-only'
+              : 'full';
+  const report = { ts, mode: modeName, checks: {} };
   const pwUrl = pathToFileURL(path.resolve(process.cwd(), 'testing/node_modules/playwright/index.mjs')).href;
   const { chromium } = await import(pwUrl);
+
+  if (aiCoachOnly || resumeOnly) {
+    const retryEvents = [];
+    const uploadedIds = new Set();
+    const withdrawnIds = new Set();
+    const studentSession = await loginRole(apiBase, studentEmail, studentPass, 'student');
+    try {
+      const uiResult = await openStagingUiSession(
+        chromium,
+        frontendUrl,
+        apiBase,
+        async (browser, { markStateChangingAction }) => {
+          const errors = [];
+          const apiFailures = [];
+          let sawStg = false;
+          let sawPrd = false;
+          const context = await browser.newContext();
+          const page = await context.newPage();
+          page.on('pageerror', (e) => errors.push(e.message));
+          page.on('request', (req) => {
+            if (req.url().startsWith(apiBase)) sawStg = true;
+            if (req.url().includes('scholrboard.onrender.com')) sawPrd = true;
+          });
+          page.on('response', (res) => {
+            if (res.url().startsWith(apiBase) && res.status() >= 400) {
+              const pathname = new URL(res.url()).pathname;
+              const reqId = res.headers()['rndr-id'] || res.headers()['x-request-id'] || 'none';
+              apiFailures.push(`${res.request().method()} ${pathname} -> HTTP ${res.status()} (requestId=${reqId})`);
+            }
+          });
+          const onNavRetry = (evt) => retryEvents.push(evt);
+          try {
+            await navigateWithRetry(page, `${frontendUrl}/login/student`, { phaseLabel: `${modeName}_student_login`, onRetry: onNavRetry });
+            await waitForPortalLoginReady(page, 'student', { phaseLabel: `${modeName}_student_login_ready` });
+            await submitPortalLogin(page, {
+              portalRole: 'student',
+              email: studentEmail,
+              password: studentPass,
+              apiBase,
+              expectedPrefix: '/student',
+              phaseLabel: `${modeName}_student_login`,
+              markStateChangingAction,
+            });
+            if (aiCoachOnly) {
+              await runAiCoachDeloitteUiFlow(page, {
+                apiBase,
+                frontendUrl,
+                onNavRetry,
+                markStateChangingAction,
+              });
+              logStepPass('ext-ai-coach', 'Standalone --ai-coach-only Deloitte HCE + multi-turn contextual follow-up verified on staging');
+            } else {
+              await runResumeVersioningUiFlow(page, {
+                apiBase,
+                frontendUrl,
+                studentToken: studentSession.token,
+                uploadedIds,
+                withdrawnIds,
+                ts,
+                onNavRetry,
+                markStateChangingAction,
+              });
+              logStepPass('ext-resume', 'Standalone --resume-only upload, replacement, Make current, withdrawal, and 410 enforcement verified on staging');
+            }
+            return { sawStagingApi: sawStg, sawProdApi: sawPrd, uiErrors: errors, uiApiFailures: apiFailures };
+          } finally {
+            await context.close().catch(() => {});
+          }
+        },
+        { allowSessionRetry: true, onRetry: (evt) => retryEvents.push(evt), phaseLabel: `${modeName}_session` }
+      );
+      assert(
+        uiResult.sawStagingApi && !uiResult.sawProdApi && uiResult.uiErrors.length === 0 && uiResult.uiApiFailures.length === 0,
+        `Standalone ${modeName} check failed (staging=${uiResult.sawStagingApi}, prod=${uiResult.sawProdApi}, pageErrors=${uiResult.uiErrors.length}, apiFailures=${JSON.stringify(uiResult.uiApiFailures)})`
+      );
+      if (aiCoachOnly) {
+        report.checks.aiCoachDeloitteMultiTurn = 'PASS';
+      } else {
+        report.checks.resumeVersioningAndWithdrawal = 'PASS';
+      }
+      report.checks.uiRetriesObserved = retryEvents.length;
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    } finally {
+      if (resumeOnly) {
+        await cleanupUploadedResumeIds({
+          apiBase,
+          uploadedIds,
+          withdrawnIds,
+          token: studentSession.token,
+        });
+      }
+    }
+  }
 
   if (extendedUiOnly) {
     const extResult = await runExtendedUiAcceptance({

@@ -707,6 +707,7 @@ test.describe('V14 Navigation Responsiveness, Fault Isolation & Developer Sync R
 
     await page.getByRole('button', { name: 'Retry prompt' }).click();
     await expect(page.getByText(/Focus on SQL, REST APIs, and System Design/)).toBeVisible();
+    await expect(page.getByText('What technical topics should I prepare next for that Deloitte role?')).toHaveCount(1);
     expect(sentPayloads).toHaveLength(3);
     expect(sentPayloads[2].conversationId).toBe('conv-deloitte-hce-1');
     expect(sentPayloads[2].message).toContain('Deloitte role');

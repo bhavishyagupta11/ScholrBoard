@@ -7,8 +7,10 @@ import mongoose from 'mongoose';
 import AiChatHistory from '../../models/AiChatHistory.js';
 import {
   sendChatMessage,
+  buildGenerationConfig,
   setGeminiClientFactoryForTest,
 } from '../../controllers/aiController.js';
+import { requestLogger } from '../../middleware/requestLogger.js';
 
 const makeRes = () => {
   const out = { statusCode: 200, body: null };
@@ -212,5 +214,157 @@ describe('V14 AI Coach Chat Reliability & History Integrity', () => {
     assert.ok(uiSrc.includes('isRetry'), 'Retry must reuse the existing user message instead of duplicating it');
     assert.ok(uiSrc.includes('inFlightRef.current'), 'Must prevent concurrent double submissions');
     assert.ok(!uiSrc.includes("text: 'Sorry, I could not complete that request"), 'Must not push fake error AI messages into transcript');
+  });
+
+  it('recovers from transient 503 overload within budget, never retries 429 models, preserves history on failure, and strips unsupported thinking_level on lite models', async () => {
+    // 1. thinkingConfig scoping: allowed on 3.8 / 3.6 / 3-flash, stripped on flash-lite
+    assert.deepEqual(
+      buildGenerationConfig('gemini-3.8-flash', { customConfig: { thinking_level: 'low' } }),
+      { thinkingConfig: { thinkingLevel: 'low' } }
+    );
+    assert.deepEqual(
+      buildGenerationConfig('gemini-3-flash-preview', { customConfig: { thinking_level: 'low' } }),
+      { thinkingConfig: { thinkingLevel: 'low' } }
+    );
+    assert.equal(
+      buildGenerationConfig('gemini-3.5-flash-lite', { customConfig: { thinking_level: 'low' } }),
+      undefined
+    );
+    assert.equal(
+      buildGenerationConfig('gemini-3.1-flash-lite', { customConfig: { thinking_level: 'low' } }),
+      undefined
+    );
+
+    // 2. Turn 1 succeeds, Turn 2 hits transient 503 on all models once then succeeds on bounded Pass 2 recovery
+    const calls = [];
+    setGeminiClientFactoryForTest(() => ({
+      getGenerativeModel: ({ model }) => ({
+        startChat: ({ history }) => ({
+          sendMessage: async () => {
+            calls.push({ model, historyLen: history.length });
+            if (history.length === 0) {
+              if (model !== 'gemini-3.5-flash-lite') throw new Error('503 Service Unavailable');
+              return { response: { text: () => 'Turn 1 answer: Deloitte HCE', usageMetadata: { totalTokenCount: 40 } } };
+            }
+            // Turn 2: first time seeing 3.5-lite with history fails with transient 503; Pass 2 succeeds cleanly
+            const priorLiteTurn2Calls = calls.filter((c) => c.historyLen === 2 && c.model === 'gemini-3.5-flash-lite').length;
+            if (model !== 'gemini-3.5-flash-lite' || priorLiteTurn2Calls === 1) {
+              throw new Error('[503 UNAVAILABLE] This model is currently experiencing high demand.');
+            }
+            return { response: { text: () => 'Turn 2 recovered answer: Revise DBMS, OS, SQL', usageMetadata: { totalTokenCount: 65 } } };
+          },
+        }),
+      }),
+    }));
+
+    const r1 = makeRes();
+    await sendChatMessage({ user: { _id: userId }, body: { message: 'Deloitte HCE role?' } }, r1);
+    assert.equal(r1.out.statusCode, 200);
+    assert.equal(r1.out.body.messageCount, 2);
+
+    const r2 = makeRes();
+    await sendChatMessage(
+      { user: { _id: userId }, body: { message: 'What 3 topics?', conversationId: r1.out.body.conversationId } },
+      r2
+    );
+    assert.equal(r2.out.statusCode, 200);
+    assert.equal(r2.out.body.modelUsed, 'gemini-3.5-flash-lite');
+    assert.equal(storedDoc.messages.length, 4);
+    assert.equal(storedDoc.messages.filter((m) => m.role === 'user').length, 2);
+
+    // 3. Mixed 429 + 503: Pass 2 must NEVER retry the 429 model, preserves DB on failure, logs all models w/ requestId, and manual retry succeeds cleanly without duplicating turns
+    const failCalls = [];
+    const warnings = [];
+    const origWarn = console.warn;
+    console.warn = (...args) => warnings.push(args.join(' '));
+    try {
+      let allowLiteSuccess = false;
+      setGeminiClientFactoryForTest(() => ({
+        getGenerativeModel: ({ model }) => ({
+          startChat: () => ({
+            sendMessage: async () => {
+              failCalls.push(model);
+              if (model === 'gemini-3.8-flash') throw new Error('429 RESOURCE_EXHAUSTED for AIzaSyFakeKeyDoNotLog1234567890');
+              if (model === 'gemini-3.5-flash-lite' && allowLiteSuccess) {
+                return { response: { text: () => 'Turn 3 manual retry succeeded', usageMetadata: { totalTokenCount: 55 } } };
+              }
+              throw new Error('503 Service Unavailable');
+            },
+          }),
+        }),
+      }));
+
+      const rFail = makeRes();
+      await sendChatMessage(
+        {
+          user: { _id: userId },
+          headers: { 'rndr-id': 'rndr-chat-audit-1' },
+          body: { message: 'Turn 3 failing once', conversationId: r1.out.body.conversationId },
+        },
+        rFail
+      );
+      assert.equal(rFail.out.statusCode, 503);
+      assert.equal(rFail.out.body.code, 'ALL_MODELS_FAILED');
+      // 3.8-flash hit 429 so must be tried ONLY once (never in Pass 2), while 503 models are retried once
+      assert.equal(failCalls.filter((m) => m === 'gemini-3.8-flash').length, 1);
+      assert.equal(storedDoc.messages.length, 4, 'Failed turn 3 must not mutate or duplicate storedDoc messages');
+
+      const logLine = warnings.find((w) => w.includes('rndr-chat-audit-1'));
+      assert.ok(logLine, 'Operator warning must include rndr-id correlation');
+      assert.ok(logLine.includes('gemini-3.6-flash') && logLine.includes('gemini-3.5-flash-lite'), 'Operator log must not truncate fallback attempts');
+      assert.equal(logLine.includes('AIzaSyFakeKeyDoNotLog'), false, 'Operator log must redact API keys');
+
+      // User clicks Retry prompt cleanly -> persists exactly 1 user + 1 model pair (length 6)
+      allowLiteSuccess = true;
+      const rRetry = makeRes();
+      await sendChatMessage(
+        {
+          user: { _id: userId },
+          body: { message: 'Turn 3 failing once', conversationId: r1.out.body.conversationId },
+        },
+        rRetry
+      );
+      assert.equal(rRetry.out.statusCode, 200);
+      assert.equal(storedDoc.messages.length, 6);
+      assert.equal(storedDoc.messages.filter((m) => m.content === 'Turn 3 failing once').length, 1);
+    } finally {
+      console.warn = origWarn;
+    }
+
+    // 4. Genuine all-429 quota exhaustion never triggers Pass 2 retries and returns AI_RATE_LIMITED
+    const quotaCalls = [];
+    setGeminiClientFactoryForTest(() => ({
+      getGenerativeModel: ({ model }) => ({
+        startChat: () => ({
+          sendMessage: async () => {
+            quotaCalls.push(model);
+            throw new Error('429 RESOURCE_EXHAUSTED quota');
+          },
+        }),
+      }),
+    }));
+    const rQuota = makeRes();
+    await sendChatMessage({ user: { _id: userId }, body: { message: 'Quota hit test' } }, rQuota);
+    assert.equal(rQuota.out.statusCode, 503);
+    assert.equal(rQuota.out.body.code, 'AI_RATE_LIMITED');
+    assert.deepEqual(quotaCalls, ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite']);
+
+    // 5. requestLogger captures rndr-id requestId cleanly
+    const origErr = console.error;
+    const reqLogs = [];
+    console.error = (...args) => reqLogs.push(args.join(' '));
+    try {
+      const listeners = {};
+      requestLogger(
+        { method: 'POST', originalUrl: '/api/ai/chat', ip: '127.0.0.1', headers: { 'rndr-id': 'rndr-req-99' } },
+        { statusCode: 503, on: (evt, fn) => { listeners[evt] = fn; } },
+        () => {}
+      );
+      listeners.finish();
+      const parsed = JSON.parse(reqLogs[0].replace('[request] ', ''));
+      assert.equal(parsed.requestId, 'rndr-req-99');
+    } finally {
+      console.error = origErr;
+    }
   });
 });

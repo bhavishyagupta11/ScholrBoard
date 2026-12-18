@@ -400,6 +400,9 @@ describe('V14 Code-Review Findings A–H Verification', () => {
       assert.deepEqual(defaults.fallbacks, DEFAULT_GEMINI_FALLBACK_MODELS.split(','));
       assert.equal(defaults.fallbacks.includes('gemini-3-flash-preview'), true);
       assert.equal(defaults.fallbacks.includes('gemini-3.5-flash-lite'), true);
+      assert.equal(defaults.fallbacks.includes('gemini-3.1-flash-lite'), true);
+      assert.equal(defaults.fallbacks.includes('gemini-3.1-flash-lite-preview'), true);
+      assert.equal(defaults.fallbacks.includes('gemini-2.5-flash'), false);
 
       process.env.GEMINI_PRIMARY_MODEL = 'gemini-2.5-flash-lite';
       assert.throws(() => validateGeminiModels(), /deprecated or invalid/);
@@ -2013,6 +2016,30 @@ describe('V14 Code-Review Findings A–H Verification', () => {
     });
     assert.equal(extendedMissingCoord.status, 1);
     assert.match(extendedMissingCoord.stderr, /Missing required QA acceptance credential env: coordinatorEmail/);
+
+    const aiCoachMissingStudent = spawnSync(process.execPath, [scriptPath, '--ai-coach-only'], {
+      cwd: repoRoot,
+      env: baseEnv,
+      encoding: 'utf8',
+    });
+    assert.equal(aiCoachMissingStudent.status, 1);
+    assert.match(aiCoachMissingStudent.stderr, /Missing required QA acceptance credential env: studentEmail/);
+
+    const resumeMissingStudent = spawnSync(process.execPath, [scriptPath, '--resume-only'], {
+      cwd: repoRoot,
+      env: { ...baseEnv, SCHOLR_QA_STUDENT_EMAIL: 'stu@example.com' },
+      encoding: 'utf8',
+    });
+    assert.equal(resumeMissingStudent.status, 1);
+    assert.match(resumeMissingStudent.stderr, /Missing required QA acceptance credential env: studentPass/);
+
+    const modeConflict = spawnSync(process.execPath, [scriptPath, '--ai-coach-only', '--resume-only'], {
+      cwd: repoRoot,
+      env: baseEnv,
+      encoding: 'utf8',
+    });
+    assert.equal(modeConflict.status, 1);
+    assert.match(modeConflict.stderr, /Specify only one targeted mode flag/);
   });
 
   it('Coordinator routing/gating, resume state sync, withdrawal 410 guards, and Render-first Vercel gating hold in source', () => {

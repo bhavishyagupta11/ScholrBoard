@@ -46,11 +46,11 @@ import { documentBufferCache } from '../utils/documentBufferCache.js';
 import { resolveValidatedDocumentBuffer, inspectCloudinaryFailure } from '../utils/documentDelivery.js';
 import { createRequire } from 'module';
 
-const sanitizeAiErrorMessage = (msg = '') =>
+const sanitizeAiErrorMessage = (msg = '', maxLen = 300) =>
   String(msg || 'AI processing failed')
     .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED_KEY]')
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
-    .slice(0, 300);
+    .slice(0, maxLen);
 
 const canUseModelMethod = (Model, methodName) =>
   mongoose.connection?.readyState === 1 || Boolean(Model?.[methodName]?.mock);
@@ -192,7 +192,10 @@ export const getGeminiModels = () => {
  */
 export const buildGenerationConfig = (modelName, { json = false, customConfig = {} } = {}) => {
   const config = { ...customConfig };
-  const isGemini38 = typeof modelName === 'string' && (modelName.includes('3.8') || modelName.includes('gemini-3.8'));
+  const name = typeof modelName === 'string' ? modelName.toLowerCase() : '';
+  const isGemini38 = name.includes('3.8') || name.includes('gemini-3.8');
+  const supportsThinkingLevel = isGemini38 || name.includes('3.6') || name.includes('3.7') || name.includes('gemini-3-flash');
+  const requestedThinkingLevel = customConfig.thinking_level || customConfig.thinkingLevel;
 
   if (isGemini38) {
     // Strip parameters unsupported on Gemini 3.8
@@ -205,15 +208,14 @@ export const buildGenerationConfig = (modelName, { json = false, customConfig = 
     delete config.candidateCount;
     delete config.thinking_budget;
     delete config.thinkingBudget;
+  }
 
-    // Use thinking_level where thinking configuration is supplied
-    if (customConfig.thinking_level || customConfig.thinkingLevel) {
-      config.thinkingConfig = {
-        thinkingLevel: customConfig.thinking_level || customConfig.thinkingLevel,
-      };
-      delete config.thinking_level;
-      delete config.thinkingLevel;
-    }
+  delete config.thinking_level;
+  delete config.thinkingLevel;
+  if (supportsThinkingLevel && requestedThinkingLevel) {
+    config.thinkingConfig = {
+      thinkingLevel: requestedThinkingLevel,
+    };
   }
 
   if (json) {
@@ -224,6 +226,22 @@ export const buildGenerationConfig = (modelName, { json = false, customConfig = 
 };
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const delayWithSignal = (ms, signal) => {
+  if (!signal) return delay(ms);
+  if (signal.aborted) return Promise.reject(Object.assign(new Error('AI request cancelled by client'), { code: 'REQUEST_ABORTED' }));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(t);
+      reject(Object.assign(new Error('AI request cancelled by client'), { code: 'REQUEST_ABORTED' }));
+    };
+    const t = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+};
 
 export const generateWithModelFallback = async ({
   prompt,
@@ -237,6 +255,8 @@ export const generateWithModelFallback = async ({
   maxAttemptsPerModel = null,
   totalBudgetMs = null,
   allowMockFallback = true,
+  customConfig = {},
+  transientRetryRounds = 0,
   signal = null,
 }) => {
   const createAbortError = () => Object.assign(new Error('AI request cancelled by client'), { code: 'REQUEST_ABORTED' });
@@ -346,19 +366,18 @@ export const generateWithModelFallback = async ({
   }
   const errors = [];
   const failureCodes = [];
+  const attemptsSummary = [];
+  const transient503Models = [];
   const models = getGeminiModels();
   const isFastTest = process.env.NODE_ENV === 'test' && Boolean(_testGeminiClientFactory);
   const retryDelayMs = isFastTest ? 10 : 800;
   const rateLimitBaseDelayMs = isFastTest ? 15 : 1500;
   const deadlineAt = typeof totalBudgetMs === 'number' && totalBudgetMs > 0 ? Date.now() + totalBudgetMs : null;
 
-  for (let modelIdx = 0; modelIdx < models.length; modelIdx++) {
-    const modelName = models[modelIdx];
-    const hasRemainingModels = modelIdx < models.length - 1;
+  const trySingleModel = async (modelName, modelIdx, modelsRemainingAfter, maxModelAttempts) => {
     let attempts = 0;
-    const maxAttempts = maxAttemptsPerModel ?? (hasRemainingModels ? 2 : 3);
-
-    while (attempts < maxAttempts) {
+    let lastModelFailureCategory = null;
+    while (attempts < maxModelAttempts) {
       if (signal?.aborted) {
         throw createAbortError();
       }
@@ -368,20 +387,23 @@ export const generateWithModelFallback = async ({
         if (remainingMs <= 150) {
           errors.push(`${modelName}: total AI deadline budget exceeded`);
           failureCodes.push('AI_TIMEOUT');
-          break;
+          attemptsSummary.push(`${modelName}#${attempts + 1}:AI_TIMEOUT:0ms`);
+          return { result: null, category: 'AI_TIMEOUT' };
         }
-        const remainingModelsAfter = models.length - 1 - modelIdx;
-        const reserveForTailMs = remainingModelsAfter > 0 ? Math.min(remainingModelsAfter * 8500, Math.floor(remainingMs * 0.45)) : 0;
+        const reserveForTailMs = modelsRemainingAfter > 0
+          ? Math.min(modelsRemainingAfter * 6500, Math.floor(remainingMs * 0.45))
+          : 0;
         attemptTimeout = Math.max(150, Math.min(attemptTimeout, remainingMs - reserveForTailMs));
       }
 
+      const attemptStartedAt = Date.now();
       let timerId = null;
       let onAbort = null;
       try {
         if (signal?.aborted) {
           throw createAbortError();
         }
-        const genConfig = buildGenerationConfig(modelName, { json });
+        const genConfig = buildGenerationConfig(modelName, { json, customConfig });
         const model = genAI.getGenerativeModel({
           model: modelName,
           ...(systemInstruction ? { systemInstruction } : {}),
@@ -417,8 +439,11 @@ export const generateWithModelFallback = async ({
 
         const text = extractGeminiText(result.response);
         if (!text) {
+          const elapsed = Date.now() - attemptStartedAt;
           errors.push(`${modelName} (attempt ${attempts + 1}): empty or blocked response`);
           failureCodes.push('MALFORMED_AI_RESPONSE');
+          attemptsSummary.push(`${modelName}#${attempts + 1}:MALFORMED:${elapsed}ms`);
+          lastModelFailureCategory = 'MALFORMED';
           break; // Safety blocked or empty -> next model immediately!
         }
 
@@ -428,9 +453,12 @@ export const generateWithModelFallback = async ({
             parsed = parseJsonResponse(text);
           } catch (parseErr) {
             attempts++;
+            const elapsed = Date.now() - attemptStartedAt;
             errors.push(`${modelName} (attempt ${attempts}): MALFORMED_AI_RESPONSE (${parseErr.message})`);
             failureCodes.push('MALFORMED_AI_RESPONSE');
-            if (attempts < maxAttempts) {
+            attemptsSummary.push(`${modelName}#${attempts}:MALFORMED:${elapsed}ms`);
+            lastModelFailureCategory = 'MALFORMED';
+            if (attempts < maxModelAttempts) {
               await delay(retryDelayMs);
               continue;
             }
@@ -438,7 +466,7 @@ export const generateWithModelFallback = async ({
           }
         }
 
-        return { text, parsed, result, modelName };
+        return { result: { text, parsed, result, modelName }, category: 'OK' };
       } catch (error) {
         if (timerId) clearTimeout(timerId);
         if (onAbort && signal) signal.removeEventListener('abort', onAbort);
@@ -446,33 +474,79 @@ export const generateWithModelFallback = async ({
           throw error?.code === 'REQUEST_ABORTED' ? error : createAbortError();
         }
         attempts++;
-        const errMsg = sanitizeAiErrorMessage(error.message || '');
+        const elapsed = Date.now() - attemptStartedAt;
+        const errMsg = sanitizeAiErrorMessage(error.message || '', 300);
         const lowerErr = errMsg.toLowerCase();
         const isNotFound = errMsg.includes('404') || lowerErr.includes('not found') || errMsg.includes('INVALID_ARGUMENT') || errMsg.includes('400');
         const isTimeout = error.code === 'AI_TIMEOUT' || lowerErr.includes('timed out');
         const isRateLimit = errMsg.includes('429') || lowerErr.includes('quota') || lowerErr.includes('resource_exhausted');
-        const isServiceUnavailable = errMsg.includes('503') || errMsg.includes('502') || lowerErr.includes('unavailable') || lowerErr.includes('overloaded');
+        const isServiceUnavailable = !isRateLimit && (errMsg.includes('503') || errMsg.includes('502') || lowerErr.includes('unavailable') || lowerErr.includes('overloaded') || lowerErr.includes('high demand'));
+        const cat = isTimeout
+          ? 'AI_TIMEOUT'
+          : isNotFound
+            ? 'AI_MODEL_UNAVAILABLE'
+            : isRateLimit
+              ? 'AI_RATE_LIMITED'
+              : isServiceUnavailable
+                ? 'SERVICE_503'
+                : 'AI_PROVIDER_ERROR';
+
         errors.push(`${modelName} (attempt ${attempts}): ${errMsg}`);
         failureCodes.push(
           isTimeout ? 'AI_TIMEOUT' : isNotFound ? 'AI_MODEL_UNAVAILABLE' : isRateLimit ? 'AI_RATE_LIMITED' : 'AI_PROVIDER_ERROR'
         );
+        attemptsSummary.push(`${modelName}#${attempts}:${cat}:${elapsed}ms`);
+        lastModelFailureCategory = cat;
 
         // Fail over immediately when other configured models are ready
-        if (isNotFound || (hasRemainingModels && (isTimeout || isRateLimit || isServiceUnavailable))) {
+        if (isNotFound || (modelsRemainingAfter > 0 && (isTimeout || isRateLimit || isServiceUnavailable))) {
           break;
         }
 
-        if (isRateLimit && attempts < maxAttempts) {
+        if (isRateLimit && attempts < maxModelAttempts) {
           const waitTime = attempts * rateLimitBaseDelayMs;
           if (deadlineAt !== null && Date.now() + waitTime >= deadlineAt) break;
           console.warn(`[ai] Rate limit hit on ${modelName}. Retrying in ${waitTime}ms...`);
           await delay(waitTime);
-        } else if (!isRateLimit && attempts < maxAttempts) {
+        } else if (!isRateLimit && attempts < maxModelAttempts) {
           if (deadlineAt !== null && Date.now() + retryDelayMs >= deadlineAt) break;
           await delay(retryDelayMs);
         } else {
           break;
         }
+      }
+    }
+    return { result: null, category: lastModelFailureCategory };
+  };
+
+  for (let modelIdx = 0; modelIdx < models.length; modelIdx++) {
+    const modelName = models[modelIdx];
+    const hasRemainingModels = modelIdx < models.length - 1;
+    const maxAttempts = maxAttemptsPerModel ?? (hasRemainingModels ? 2 : 3);
+    const { result, category } = await trySingleModel(
+      modelName,
+      modelIdx,
+      models.length - 1 - modelIdx,
+      maxAttempts
+    );
+    if (result) return result;
+    // Only re-attempt genuinely transient 503 overload (NEVER retry 429 quota or 404 invalid models)
+    if (category === 'SERVICE_503' && !transient503Models.includes(modelName)) {
+      transient503Models.push(modelName);
+    }
+  }
+
+  // Bounded transient 503 recovery round strictly within remaining total budget
+  if (transientRetryRounds > 0 && transient503Models.length > 0 && !signal?.aborted) {
+    const retryWaitMs = isFastTest ? 10 : 850;
+    const minBudgetForRetry = isFastTest ? 40 : 4000;
+    const remainingBeforeWait = deadlineAt !== null ? deadlineAt - Date.now() : Number.MAX_SAFE_INTEGER;
+    if (remainingBeforeWait >= minBudgetForRetry) {
+      await delayWithSignal(retryWaitMs, signal);
+      for (let idx = transient503Models.length - 1; idx >= 0; idx--) {
+        if (deadlineAt !== null && deadlineAt - Date.now() <= 200) break;
+        const { result } = await trySingleModel(transient503Models[idx], 1, idx, 1);
+        if (result) return result;
       }
     }
   }
@@ -489,7 +563,11 @@ export const generateWithModelFallback = async ({
 
   const failure = new Error(`${primaryFailureCode}: ${errors.join(' | ')}`);
   failure.code = primaryFailureCode;
-  failure.reasonCode = uniqueCodes[uniqueCodes.length - 1] || 'AI_PROVIDER_ERROR';
+  failure.reasonCode =
+    uniqueCodes.length === 1 && uniqueCodes[0] === 'AI_RATE_LIMITED'
+      ? 'AI_RATE_LIMITED'
+      : uniqueCodes[uniqueCodes.length - 1] || 'AI_PROVIDER_ERROR';
+  failure.attemptsSummary = attemptsSummary;
   throw failure;
 };
 
@@ -622,9 +700,9 @@ export const sendChatMessage = async (req, res) => {
     const systemContext = buildUserContext(profileDoc, latestAnalytics);
     const historyForGemini = buildGeminiHistory(conversation?.messages || []);
 
-    const firstModelTimeoutMs = Number(process.env.AI_CHAT_FIRST_MODEL_TIMEOUT_MS) || 12000;
-    const modelTimeoutMs = Number(process.env.AI_CHAT_MODEL_TIMEOUT_MS) || 20000;
-    const totalBudgetMs = Number(process.env.AI_CHAT_TOTAL_BUDGET_MS) || 42000;
+    const firstModelTimeoutMs = Number(process.env.AI_CHAT_FIRST_MODEL_TIMEOUT_MS) || 9000;
+    const modelTimeoutMs = Number(process.env.AI_CHAT_MODEL_TIMEOUT_MS) || 15000;
+    const totalBudgetMs = Number(process.env.AI_CHAT_TOTAL_BUDGET_MS) || 45000;
 
     let aiResponse = '';
     let usageTokens = 0;
@@ -646,6 +724,8 @@ export const sendChatMessage = async (req, res) => {
         maxAttemptsPerModel: 1,
         totalBudgetMs,
         allowMockFallback: false,
+        customConfig: { thinking_level: 'low' },
+        transientRetryRounds: 1,
         signal: abortController.signal,
       });
       aiResponse = String(text || '').trim();
@@ -653,6 +733,7 @@ export const sendChatMessage = async (req, res) => {
       modelUsed = modelName || modelUsed;
     } catch (aiErr) {
       const code = aiErr.code || 'AI_SERVICE_UNAVAILABLE';
+      const reqId = req?.headers?.['rndr-id'] || req?.headers?.['x-request-id'] || 'none';
       if (code === 'REQUEST_ABORTED') {
         if (res?.writableEnded || res?.destroyed) return;
         return res.status(499).json({
@@ -661,7 +742,9 @@ export const sendChatMessage = async (req, res) => {
           message: 'AI Coach request was cancelled.',
         });
       }
-      console.warn(`[ai] sendChatMessage failed (${code}): ${sanitizeAiErrorMessage(aiErr.message)}`);
+      console.warn(
+        `[ai] sendChatMessage failed (code=${code}, reason=${aiErr.reasonCode || 'none'}, requestId=${reqId}, attempts=${JSON.stringify(aiErr.attemptsSummary || [])}): ${sanitizeAiErrorMessage(aiErr.message, 800)}`
+      );
 
       if (code === 'GEMINI_API_KEY_NOT_CONFIGURED') {
         return res.status(503).json({
@@ -806,7 +889,9 @@ Return ONLY the JSON array, no other text.`;
       prompt,
       systemInstruction: systemContext,
       json: true,
+      firstModelTimeoutMs: 8000,
       totalBudgetMs,
+      transientRetryRounds: 1,
     });
     let recommendations = [...DEFAULT_RECOMMENDATIONS];
 
@@ -861,7 +946,14 @@ Return a JSON object with this structure:
 }
 Return ONLY the JSON, no other text.`;
 
-    const { text } = await generateWithModelFallback({ prompt, systemInstruction: systemContext, json: true });
+    const { text } = await generateWithModelFallback({
+      prompt,
+      systemInstruction: systemContext,
+      json: true,
+      firstModelTimeoutMs: 10000,
+      totalBudgetMs: 40000,
+      transientRetryRounds: 1,
+    });
     let roadmap;
     try {
       roadmap = parseJsonResponse(text);
@@ -1334,6 +1426,9 @@ You must return VALID JSON ONLY with this exact schema:
       prompt,
       systemInstruction,
       json: true,
+      firstModelTimeoutMs: Number(process.env.AI_RESUME_FIRST_MODEL_TIMEOUT_MS) || 10000,
+      totalBudgetMs: Number(process.env.AI_RESUME_TOTAL_BUDGET_MS) || 45000,
+      transientRetryRounds: 1,
     });
 
     let envelope;
@@ -1533,7 +1628,7 @@ You must return VALID JSON ONLY with this exact schema:
 
   } catch (error) {
     if (error.statusCode) return res.status(error.statusCode).json({ success: false, message: error.message });
-    console.error('analyzeResume error:', error.name);
+    const reqId = req?.headers?.['rndr-id'] || req?.headers?.['x-request-id'] || 'none';
     const errorCode = error.code || (
       error.message.includes('PDF_APPEARS_SCANNED') ? 'PDF_APPEARS_SCANNED' :
       error.message.includes('PDF_RETRIEVAL_FAILED') ? 'PDF_RETRIEVAL_FAILED' :
@@ -1542,6 +1637,9 @@ You must return VALID JSON ONLY with this exact schema:
       error.message.includes('GEMINI_API_KEY_NOT_CONFIGURED') ? 'GEMINI_API_KEY_NOT_CONFIGURED' :
       error.message.includes('ALL_MODELS_FAILED') ? 'ALL_MODELS_FAILED' :
       'ANALYSIS_FAILED'
+    );
+    console.error(
+      `[ai] analyzeResume failed (code=${errorCode}, reason=${error.reasonCode || 'none'}, requestId=${reqId}, attempts=${JSON.stringify(error.attemptsSummary || [])}): ${sanitizeAiErrorMessage(error.message, 600)}`
     );
 
     if (req.body.analysisId) {
@@ -1558,7 +1656,7 @@ You must return VALID JSON ONLY with this exact schema:
       success: false,
       message: 'Resume analysis failed',
       error: errorCode,
-      details: error.message,
+      details: sanitizeAiErrorMessage(error.message, 400),
     });
   }
 };
@@ -1764,6 +1862,9 @@ Return ONLY valid JSON with this exact shape:
       prompt: typeof promptInput === 'string' ? promptInput : prompt,
       parts: Array.isArray(promptInput) ? promptInput : null,
       json: true,
+      firstModelTimeoutMs: Number(process.env.AI_CERT_FIRST_MODEL_TIMEOUT_MS) || 10000,
+      totalBudgetMs: Number(process.env.AI_CERT_TOTAL_BUDGET_MS) || 42000,
+      transientRetryRounds: 1,
     });
     const extracted = parsed || parseJsonResponse(certJson);
     if (!extracted || typeof extracted !== 'object' || Array.isArray(extracted)) {
@@ -1851,23 +1952,32 @@ Return ONLY valid JSON with this exact shape:
     if (error.statusCode) return res.status(error.statusCode).json({ success: false, message: error.message });
     const rawMsg = error?.message || '';
     const errCode =
-      error?.code ||
-      (rawMsg.includes('GEMINI_API_KEY')
-        ? 'GEMINI_API_KEY_NOT_CONFIGURED'
-        : rawMsg.includes('timed out')
-          ? 'AI_TIMEOUT'
-          : 'CERTIFICATE_EXTRACTION_FAILED');
+      error?.reasonCode === 'AI_RATE_LIMITED'
+        ? 'AI_RATE_LIMITED'
+        : error?.code ||
+          (rawMsg.includes('GEMINI_API_KEY')
+            ? 'GEMINI_API_KEY_NOT_CONFIGURED'
+            : rawMsg.includes('timed out')
+              ? 'AI_TIMEOUT'
+              : 'CERTIFICATE_EXTRACTION_FAILED');
 
     const safeMessageMap = {
       GEMINI_API_KEY_NOT_CONFIGURED: 'AI service not configured.',
       MALFORMED_AI_RESPONSE: 'AI model returned malformed certificate data. Please retry or edit details manually.',
       AI_TIMEOUT: 'Certificate extraction timed out before the model responded. Please retry.',
       AI_MODEL_UNAVAILABLE: 'Configured AI extraction model is unavailable. Please contact support or retry.',
+      AI_RATE_LIMITED: 'All AI models are temporarily rate limited. Please retry in a moment.',
       ALL_MODELS_FAILED: 'All configured AI models failed to process this certificate. Please retry shortly.',
     };
     const sanitizedUserMsg = safeMessageMap[errCode] || 'Certificate extraction failed; retry or contact support.';
+    const reqId = req?.headers?.['rndr-id'] || req?.headers?.['x-request-id'] || 'none';
 
-    console.error('Certificate extraction failed', { code: errCode, providerCode: error.reasonCode || null });
+    console.error('Certificate extraction failed', {
+      code: errCode,
+      providerCode: error.reasonCode || null,
+      requestId: reqId,
+      attempts: error.attemptsSummary || [],
+    });
 
     if (activeCertId && canUseModelMethod(Profile, 'updateOne')) {
       try {
@@ -1898,7 +2008,7 @@ Return ONLY valid JSON with this exact shape:
     const status =
       errCode === 'AI_TIMEOUT'
         ? 504
-        : errCode === 'AI_MODEL_UNAVAILABLE' || errCode === 'ALL_MODELS_FAILED'
+        : errCode === 'AI_MODEL_UNAVAILABLE' || errCode === 'ALL_MODELS_FAILED' || errCode === 'AI_RATE_LIMITED'
           ? 503
           : errCode === 'MALFORMED_AI_RESPONSE'
             ? 502
