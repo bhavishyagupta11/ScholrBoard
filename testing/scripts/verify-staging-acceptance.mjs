@@ -442,6 +442,7 @@ export async function cleanupUploadedResumeIds({
 
 export async function awaitResponseAcrossAction(page, {
   predicate,
+  requestPredicate = null,
   actionFn,
   timeoutMs = 75_000,
   phaseLabel = 'response_wait',
@@ -454,6 +455,42 @@ export async function awaitResponseAcrossAction(page, {
   let matched = null;
   let lifecycleErr = null;
   let notifyChange = null;
+  let matchedRequestCount = 0;
+  const failedRequests = [];
+  const effectiveRequestPredicate = typeof requestPredicate === 'function' ? requestPredicate : predicate;
+
+  const sanitizeReqDescriptor = (req) => {
+    const rawUrl = typeof req?.url === 'function' ? req.url() : String(req?.url || '');
+    let pathname = 'unknown';
+    try {
+      pathname = new URL(rawUrl, 'https://placeholder.local').pathname;
+    } catch {
+      pathname = 'unknown';
+    }
+    const method = typeof req?.method === 'function' ? req.method() : String(req?.method || 'UNKNOWN');
+    return `${String(method).toUpperCase()} ${pathname}`;
+  };
+
+  const matchRequest = (req) => {
+    try {
+      return Boolean(effectiveRequestPredicate(req));
+    } catch {
+      return false;
+    }
+  };
+
+  const onRequest = (req) => {
+    if (matchRequest(req)) {
+      matchedRequestCount += 1;
+    }
+  };
+
+  const onRequestFailed = (req) => {
+    if (!matchRequest(req)) return;
+    const rawFailure = typeof req?.failure === 'function' ? req.failure() : req?.failure;
+    const reason = rawFailure?.errorText || (typeof rawFailure === 'string' ? rawFailure : 'unknown');
+    failedRequests.push(`${sanitizeReqDescriptor(req)}: ${reason}`);
+  };
 
   const wake = () => {
     if (notifyChange) {
@@ -522,6 +559,8 @@ export async function awaitResponseAcrossAction(page, {
   const onContextClose = () => recordLifecycle('Target browser context was closed');
   const onBrowserDisconnected = () => recordLifecycle('Target browser disconnected');
 
+  addSafeListener(page, 'request', onRequest);
+  addSafeListener(page, 'requestfailed', onRequestFailed);
   addSafeListener(page, 'response', onResponse);
   addSafeListener(page, 'close', onPageClose);
   addSafeListener(page, 'crash', onPageCrash);
@@ -559,7 +598,15 @@ export async function awaitResponseAcrossAction(page, {
       const remaining = timeoutMs - elapsed;
       if (remaining <= 0) {
         const currentUrl = typeof page.url === 'function' ? page.url() : 'unknown';
-        throw new Error(`Timed out after ${timeoutMs}ms waiting for response in ${phaseLabel} (url=${currentUrl})`);
+        const pendingCount = Math.max(0, matchedRequestCount - failedRequests.length);
+        const failedSuffix = failedRequests.length > 0
+          ? `, requestFailed=[${failedRequests.join('; ')}]`
+          : '';
+        throw new Error(
+          `Timed out after ${timeoutMs}ms waiting for response in ${phaseLabel} `
+          + `(url=${currentUrl}, requestIssued=${matchedRequestCount > 0}, requestCount=${matchedRequestCount}, `
+          + `failedCount=${failedRequests.length}, pendingCount=${pendingCount}, matchedResponse=false${failedSuffix})`
+        );
       }
 
       const stepMs = typeof earlySettleCheckFn === 'function' ? Math.min(100, remaining) : remaining;
@@ -589,6 +636,8 @@ export async function awaitResponseAcrossAction(page, {
   } finally {
     if (waitTimer) clearTimeout(waitTimer);
     if (pollTimer) clearTimeout(pollTimer);
+    removeSafeListener(page, 'request', onRequest);
+    removeSafeListener(page, 'requestfailed', onRequestFailed);
     removeSafeListener(page, 'response', onResponse);
     removeSafeListener(page, 'close', onPageClose);
     removeSafeListener(page, 'crash', onPageCrash);
@@ -1793,7 +1842,9 @@ export async function runResumeVersioningUiFlow(page, {
       .last();
 
   const effectivePoll = pollApiFn || ((analysisId) => apiCall(apiBase, `/upload/resume/analyses/${analysisId}`, { token: studentToken }));
+  let dialogCount = 0;
   const onDialog = (d) => {
+    dialogCount += 1;
     Promise.resolve(d.accept()).catch(() => {});
   };
   addSafeListener(page, 'dialog', onDialog);
@@ -1885,10 +1936,18 @@ export async function runResumeVersioningUiFlow(page, {
       const row = resumeRowForFile(targetName);
       const removeBtn = row.getByRole('button', { name: 'Remove version' });
       await removeBtn.waitFor({ state: 'visible', timeout: 10_000 });
+      await removeBtn.click({ trial: true, timeout: 15_000 });
+      const dialogBefore = dialogCount;
       markStateChangingAction?.();
       const { matched: delMatched } = await awaitResponseAcrossAction(page, {
         predicate: (r) => matchApiEndpointResponse(r, `/api/documents/resume/${targetId}`, 'DELETE', apiBase),
-        actionFn: () => removeBtn.click(),
+        actionFn: async () => {
+          await removeBtn.click();
+          assert(
+            dialogCount > dialogBefore,
+            `Remove version click for ${targetName} (${targetId}) did not trigger confirmation dialog (possible busy-state click drop)`
+          );
+        },
         timeoutMs: 30_000,
         phaseLabel: `ext_resume_withdraw_${targetName}`,
       });

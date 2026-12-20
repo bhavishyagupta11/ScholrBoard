@@ -342,7 +342,7 @@ describe('V14 Code-Review Findings A–H Verification', () => {
 
   it('Finding 7A/7B/7F UI wiring assertions: AdminAdvisors Review, ResumeAnalyzerPage feedback/refresh, and AdminPlacementDashboard layout', () => {
     const resumeSrc = fs.readFileSync(path.join(repoRoot, 'client/src/pages/ResumeAnalyzerPage.jsx'), 'utf8');
-    assert.ok(resumeSrc.includes('refreshProfile()'), 'ResumeAnalyzerPage must refreshProfile on current/delete actions');
+    assert.ok(resumeSrc.includes('refreshProfile?.()'), 'ResumeAnalyzerPage must refreshProfile on current/delete actions');
     const deletionRenderPos = resumeSrc.indexOf('{deletionStatus && (');
     const activeSectionPos = resumeSrc.indexOf('{activeId && (');
     assert.ok(deletionRenderPos > 0 && deletionRenderPos < activeSectionPos, 'deletionStatus must render outside {activeId && ...}');
@@ -2059,7 +2059,10 @@ describe('V14 Code-Review Findings A–H Verification', () => {
     assert.equal(facApp.includes('Advisor review only'), true);
     assert.equal(odCtrl.includes("populate('studentId', 'name studentId department semester advisorId')"), true);
     assert.equal(resumePage.includes('analysis.isCurrent'), true);
-    assert.equal(resumePage.includes('busyActionId'), true);
+    assert.equal(resumePage.includes('busyAction'), true);
+    assert.equal(resumePage.includes('versionActionLockRef'), true);
+    assert.equal(resumePage.includes('disabled={Boolean(busyAction)}'), true);
+    assert.equal(resumePage.includes('disabled={busyActionId ==='), false);
     assert.equal(uploadCtrl.includes("res.status(410).send('Document withdrawn')"), true);
     assert.equal(vercelCfg.git?.deploymentEnabled?.main, false);
     assert.equal(vercelCfg.git?.deploymentEnabled?.['release/v14-stabilization'], false);
@@ -2267,6 +2270,53 @@ describe('V14 Code-Review Findings A–H Verification', () => {
       assert.equal(matched.requestId, 'rndr-chat-2');
       assert.deepEqual(matched.requestPostData, { message: 'follow-up', conversationId: 'conv_abc_123' });
       assert.equal(fakePage.listenerCount('response'), 0);
+      assert.equal(fakePage.listenerCount('request'), 0);
+      assert.equal(fakePage.listenerCount('requestfailed'), 0);
+
+      // 2b. Timeout diagnostics clearly report whether request was never issued, stayed pending, or failed
+      await assert.rejects(
+        () => awaitResponseAcrossAction(fakePage, {
+          predicate: (r) => matchApiEndpointResponse(r, '/api/documents/resume/res_none', 'DELETE', 'https://scholrboard-staging.onrender.com/api'),
+          actionFn: async () => {},
+          timeoutMs: 25,
+          phaseLabel: 'unit_never_issued',
+        }),
+        /requestIssued=false, requestCount=0, failedCount=0, pendingCount=0, matchedResponse=false/
+      );
+      await assert.rejects(
+        () => awaitResponseAcrossAction(fakePage, {
+          predicate: (r) => matchApiEndpointResponse(r, '/api/documents/resume/res_pending', 'DELETE', 'https://scholrboard-staging.onrender.com/api'),
+          actionFn: async () => {
+            fakePage.emit('request', {
+              url: () => 'https://scholrboard-staging.onrender.com/api/documents/resume/res_pending?secret=hide',
+              method: () => 'DELETE',
+            });
+          },
+          timeoutMs: 25,
+          phaseLabel: 'unit_pending_req',
+        }),
+        /requestIssued=true, requestCount=1, failedCount=0, pendingCount=1, matchedResponse=false/
+      );
+      await assert.rejects(
+        () => awaitResponseAcrossAction(fakePage, {
+          predicate: (r) => matchApiEndpointResponse(r, '/api/documents/resume/res_fail', 'DELETE', 'https://scholrboard-staging.onrender.com/api'),
+          actionFn: async () => {
+            const req = {
+              url: () => 'https://scholrboard-staging.onrender.com/api/documents/resume/res_fail?token=redact',
+              method: () => 'DELETE',
+              failure: () => ({ errorText: 'net::ERR_FAILED' }),
+            };
+            fakePage.emit('request', req);
+            fakePage.emit('requestfailed', req);
+          },
+          timeoutMs: 25,
+          phaseLabel: 'unit_failed_req',
+        }),
+        (err) => /requestIssued=true, requestCount=1, failedCount=1, pendingCount=0, matchedResponse=false, requestFailed=\[DELETE \/api\/documents\/resume\/res_fail: net::ERR_FAILED\]/.test(err.message)
+          && !err.message.includes('redact')
+      );
+      assert.equal(fakePage.listenerCount('request'), 0);
+      assert.equal(fakePage.listenerCount('requestfailed'), 0);
 
       // 3. Action throwing mid-flight never leaks an unhandledRejection
       await assert.rejects(

@@ -1024,4 +1024,118 @@ test.describe('V14 Navigation Responsiveness, Fault Isolation & Developer Sync R
       process.off('unhandledRejection', onUnhandled);
     }
   });
+
+  test('Resume Analyzer disables sibling version actions while Make current refreshes profile and handles cancel, error, and single withdrawal', async ({ page }) => {
+    await loginViaUI(page, 'student');
+
+    let listState = [
+      { _id: 'race_v2', fileName: 'race-v2.pdf', isCurrent: true, analysisStatus: 'completed', atsScore: 88, createdAt: new Date().toISOString() },
+      { _id: 'race_v1', fileName: 'race-v1.pdf', isCurrent: false, analysisStatus: 'completed', atsScore: 81, createdAt: new Date(Date.now() - 60_000).toISOString() },
+    ];
+    let releaseProfileRefresh = null;
+    let holdNextProfileRefresh = false;
+    let profileRefreshCalls = 0;
+    let deleteAttempts = 0;
+    let releaseDelete = null;
+    let failNextDelete = true;
+
+    await page.route('**/api/upload/resume/analyses', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true, analyses: listState }) });
+    });
+    await page.route('**/api/upload/resume/analyses/*', async (route) => {
+      const id = route.request().url().split('/').pop();
+      const found = listState.find((x) => x._id === id) || listState[0];
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true, analysis: found }) });
+    });
+    await page.route('**/api/profile/me', async (route) => {
+      profileRefreshCalls += 1;
+      if (holdNextProfileRefresh) {
+        holdNextProfileRefresh = false;
+        await new Promise((resolve) => {
+          releaseProfileRefresh = resolve;
+        });
+      }
+      await route.continue();
+    });
+    await page.route('**/api/documents/resume/race_v1/current', async (route) => {
+      holdNextProfileRefresh = true;
+      listState = listState.map((x) => ({ ...x, isCurrent: x._id === 'race_v1' }));
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true }) });
+    });
+    await page.route('**/api/documents/resume/race_v2', async (route) => {
+      if (route.request().method() !== 'DELETE') return route.continue();
+      deleteAttempts += 1;
+      await new Promise((resolve) => {
+        releaseDelete = resolve;
+      });
+      if (failNextDelete) {
+        failNextDelete = false;
+        await route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ success: false, message: 'Controlled withdrawal failure' }) });
+        return;
+      }
+      listState = listState.filter((x) => x._id !== 'race_v2');
+      await route.fulfill({ status: 202, contentType: 'application/json', body: JSON.stringify({ success: true, status: 'paused', detail: 'Withdrawal recorded; paused.' }) });
+    });
+
+    await page.goto('/student/resume');
+    await expect(page.locator('h1', { hasText: 'Resume Analyzer' })).toBeVisible();
+
+    const rowFor = (name) =>
+      page.locator('div.flex-wrap')
+        .filter({ has: page.locator('button', { hasText: name }) })
+        .filter({ has: page.getByRole('button', { name: /Remove version|Removing…/ }) })
+        .last();
+
+    const v1Row = rowFor('race-v1.pdf');
+    const v2Row = rowFor('race-v2.pdf');
+    const makeCurrentBtn = v1Row.getByRole('button', { name: 'Make current' });
+    await expect(makeCurrentBtn).toBeVisible();
+    await makeCurrentBtn.click();
+
+    // While GET /api/profile/me is still pending after PUT /current returns 200,
+    // ALL version buttons remain disabled and the success banner waits for full refresh settlement.
+    await expect.poll(() => Boolean(releaseProfileRefresh), { timeout: 10_000 }).toBe(true);
+    await expect(v1Row.getByRole('button', { name: 'Updating…' })).toBeDisabled();
+    await expect(v1Row.getByRole('button', { name: 'Updating…' })).toHaveAttribute('aria-busy', 'true');
+    await expect(v1Row.getByRole('button', { name: 'Remove version' })).toBeDisabled();
+    await expect(v2Row.getByRole('button', { name: 'Remove version' })).toBeDisabled();
+    await expect(page.getByText('Current résumé version updated.')).toHaveCount(0);
+
+    // Release profile refresh -> status appears, v1 is Current, and buttons re-enable together
+    releaseProfileRefresh();
+    await expect(page.getByText('Current résumé version updated.')).toBeVisible({ timeout: 10_000 });
+    await expect(v1Row.getByText('Current', { exact: true })).toBeVisible();
+    await expect(v2Row.getByRole('button', { name: 'Remove version' })).toBeEnabled();
+    expect(profileRefreshCalls).toBeGreaterThanOrEqual(2);
+
+    // Cancelling confirmation emits zero DELETE requests and preserves race-v2.pdf
+    page.once('dialog', (d) => d.dismiss());
+    await v2Row.getByRole('button', { name: 'Remove version' }).click();
+    await page.waitForTimeout(100);
+    expect(deleteAttempts).toBe(0);
+    await expect(page.getByText('race-v2.pdf').first()).toBeVisible();
+
+    // Accepting confirmation disables all sibling actions while DELETE is pending, then surfaces HTTP 500 cleanly
+    page.once('dialog', (d) => d.accept());
+    await v2Row.getByRole('button', { name: 'Remove version' }).click();
+    await expect.poll(() => Boolean(releaseDelete), { timeout: 10_000 }).toBe(true);
+    await expect(v2Row.getByRole('button', { name: 'Removing…' })).toBeDisabled();
+    await expect(v2Row.getByRole('button', { name: 'Removing…' })).toHaveAttribute('aria-busy', 'true');
+    await expect(v1Row.getByRole('button', { name: 'Remove version' })).toBeDisabled();
+    releaseDelete();
+    releaseDelete = null;
+    await expect(page.getByText('Controlled withdrawal failure')).toBeVisible({ timeout: 10_000 });
+    await expect(v2Row.getByRole('button', { name: 'Remove version' })).toBeEnabled();
+    expect(deleteAttempts).toBe(1);
+
+    // Explicit second user withdrawal succeeds once with HTTP 202 and preserves v1 as Current
+    page.once('dialog', (d) => d.accept());
+    await v2Row.getByRole('button', { name: 'Remove version' }).click();
+    await expect.poll(() => Boolean(releaseDelete), { timeout: 10_000 }).toBe(true);
+    releaseDelete();
+    await expect(page.getByText('Withdrawal recorded; paused.')).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator('button', { hasText: 'race-v2.pdf' })).toHaveCount(0);
+    await expect(v1Row.getByText('Current', { exact: true })).toBeVisible();
+    expect(deleteAttempts).toBe(2);
+  });
 });

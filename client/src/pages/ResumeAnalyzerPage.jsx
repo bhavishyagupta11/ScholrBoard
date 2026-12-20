@@ -762,11 +762,12 @@ export function ResumeAnalyzerPage() {
   const [analysisError,  setAnalysisError]  = useState(null);
   const [deletionStatus, setDeletionStatus] = useState('');
   const [loadingHistory, setLoadingHistory] = useState(true);
-  const [busyActionId,   setBusyActionId]   = useState(null);
+  const [busyAction,     setBusyAction]     = useState(null);
 
-  const pollTimerRef = useRef(null);
-  const fileInputRef = useRef(null);
-  const activeIdRef  = useRef(activeId);
+  const pollTimerRef        = useRef(null);
+  const fileInputRef        = useRef(null);
+  const activeIdRef         = useRef(activeId);
+  const versionActionLockRef = useRef(false);
 
   useEffect(() => {
     activeIdRef.current = activeId;
@@ -1177,74 +1178,100 @@ export function ResumeAnalyzerPage() {
             </div>
           ) : (
             <div className="space-y-2">
-              {analyses.map(a => (
-                <div key={resolveId(a._id)} className="flex flex-wrap items-center gap-2">
+              {analyses.map(a => {
+                const rowId = resolveId(a._id);
+                const isUpdatingCurrent = busyAction?.id === rowId && busyAction?.type === 'current';
+                const isRemovingVersion = busyAction?.id === rowId && busyAction?.type === 'remove';
+                return (
+                <div key={rowId} className="flex flex-wrap items-center gap-2">
                   <div className="flex-1 min-w-[220px]">
                     <HistoryItem
-                      key={resolveId(a._id)}
+                      key={rowId}
                       analysis={a}
-                      isActive={activeId === resolveId(a._id)}
-                      onClick={() => loadAnalysis(resolveId(a._id))}
+                      isActive={activeId === rowId}
+                      onClick={() => loadAnalysis(rowId)}
                     />
                   </div>
-                  {!a.isCurrent && a.analysisStatus === 'completed' && (
+                  {(!a.isCurrent || isUpdatingCurrent) && a.analysisStatus === 'completed' && (
                     <button
                       type="button"
                       className="btn btn-outline"
-                      disabled={busyActionId === resolveId(a._id)}
+                      disabled={Boolean(busyAction)}
+                      aria-busy={isUpdatingCurrent}
                       onClick={async () => {
-                        const targetId = resolveId(a._id);
-                        if (!targetId || busyActionId) return;
-                        setBusyActionId(targetId);
+                        if (!rowId || versionActionLockRef.current) return;
+                        versionActionLockRef.current = true;
+                        setBusyAction({ id: rowId, type: 'current' });
                         setAnalysisError(null);
                         setDeletionStatus('');
                         try {
-                          await apiRequest('/documents/resume/' + targetId + '/current', { method: 'PUT' });
-                          setDeletionStatus('Current résumé version updated.');
-                          await Promise.all([fetchAnalyses({ skipAutoSelect: true }), refreshProfile()]);
+                          await apiRequest('/documents/resume/' + rowId + '/current', { method: 'PUT' });
+                          const refreshResults = await Promise.allSettled([
+                            fetchAnalyses({ skipAutoSelect: true }),
+                            Promise.resolve().then(() => refreshProfile?.()),
+                          ]);
+                          const refreshFailed = refreshResults.some((r) => r.status === 'rejected');
+                          setDeletionStatus(
+                            refreshFailed
+                              ? 'Current résumé version updated. Refresh the page if your profile summary looks stale.'
+                              : 'Current résumé version updated.'
+                          );
                         } catch (e) {
                           setAnalysisError(e.message || 'Failed to update current résumé version.');
                         } finally {
-                          setBusyActionId(null);
+                          versionActionLockRef.current = false;
+                          setBusyAction(null);
                         }
                       }}
                     >
-                      Make current
+                      {isUpdatingCurrent ? 'Updating…' : 'Make current'}
                     </button>
                   )}
                   <button
                     type="button"
                     className="btn btn-outline"
-                    disabled={busyActionId === resolveId(a._id)}
+                    disabled={Boolean(busyAction)}
+                    aria-busy={isRemovingVersion}
                     onClick={async () => {
-                      const targetId = resolveId(a._id);
-                      if (!targetId || busyActionId) return;
+                      if (!rowId || versionActionLockRef.current) return;
                       if (!window.confirm('Remove this résumé version and request storage erasure?')) return;
-                      setBusyActionId(targetId);
+                      versionActionLockRef.current = true;
+                      setBusyAction({ id: rowId, type: 'remove' });
                       setAnalysisError(null);
                       setDeletionStatus('');
                       try {
-                        const result = await apiRequest('/documents/resume/' + targetId, { method: 'DELETE' });
-                        if (activeIdRef.current === targetId) {
+                        const result = await apiRequest('/documents/resume/' + rowId, { method: 'DELETE' });
+                        if (activeIdRef.current === rowId) {
                           clearInterval(pollTimerRef.current);
                           activeIdRef.current = null;
                           setActiveId(null);
                           setActiveAnalysis(null);
                           setProcessing(false);
                         }
-                        setDeletionStatus(result.detail || 'Résumé version removed.');
-                        await Promise.all([fetchAnalyses({ skipAutoSelect: true }), refreshProfile()]);
+                        const refreshResults = await Promise.allSettled([
+                          fetchAnalyses({ skipAutoSelect: true }),
+                          Promise.resolve().then(() => refreshProfile?.()),
+                        ]);
+                        const refreshFailed = refreshResults.some((r) => r.status === 'rejected');
+                        const baseMsg = result.detail || 'Résumé version removed.';
+                        setDeletionStatus(
+                          refreshFailed
+                            ? `${baseMsg} Refresh the page if your list or profile summary looks stale.`
+                            : baseMsg
+                        );
                       } catch (e) {
                         setAnalysisError(e.message || 'Failed to remove résumé version.');
                       } finally {
-                        setBusyActionId(null);
+                        versionActionLockRef.current = false;
+                        setBusyAction(null);
                       }
                     }}
                   >
-                    Remove version
+                    {isRemovingVersion ? 'Removing…' : 'Remove version'}
                   </button>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
