@@ -1,6 +1,10 @@
 import { useState, useEffect, useRef } from 'react';
 import { useProfile } from '../contexts/ProfileContext.jsx';
 import developerSyncApi from '../api/developerSync.api.js';
+import { sanitizeSyncMessage } from '../utils/syncMessage.js';
+
+const FULL_COOLDOWN_MS = 15 * 60 * 1000;
+const PARTIAL_COOLDOWN_MS = 60 * 1000;
 
 export function usePlatformSync() {
   const { profile, refreshProfile } = useProfile();
@@ -14,18 +18,21 @@ export function usePlatformSync() {
   const githubSyncTime = profile?.codingStats?.githubLastSyncedAt;
   const leetcodeSyncTime = profile?.codingStats?.leetcodeLastSyncedAt;
   const codeforcesSyncTime = profile?.codingStats?.codeforcesLastSyncedAt;
-  const allSyncTime = profile?.codingStats?.lastSyncedAt;
+  const allSyncTime = profile?.codingStats?.lastAllSyncedAt || profile?.codingStats?.lastSyncedAt;
+  const isGithubPartial = profile?.platformSyncStates?.github?.syncStatus === 'PARTIAL';
 
-  const calculateSeconds = (timeStr) => {
+  const calculateSeconds = (timeStr, cooldownMs = FULL_COOLDOWN_MS) => {
     if (!timeStr) return 0;
     const elapsed = Date.now() - new Date(timeStr).getTime();
-    const cooldownMs = 15 * 60 * 1000; // 15 mins
     return elapsed < cooldownMs ? Math.ceil((cooldownMs - elapsed) / 1000) : 0;
   };
 
   // Recalculate cooldowns when sync timestamps change
   useEffect(() => {
-    const initialGithub = calculateSeconds(githubSyncTime);
+    const initialGithub = calculateSeconds(
+      githubSyncTime,
+      isGithubPartial ? PARTIAL_COOLDOWN_MS : FULL_COOLDOWN_MS
+    );
     const initialLeetcode = calculateSeconds(leetcodeSyncTime);
     const initialCodeforces = calculateSeconds(codeforcesSyncTime);
     const initialAll = calculateSeconds(allSyncTime);
@@ -36,12 +43,12 @@ export function usePlatformSync() {
       codeforces: initialCodeforces,
       all: initialAll
     });
-  }, [githubSyncTime, leetcodeSyncTime, codeforcesSyncTime, allSyncTime]);
+  }, [githubSyncTime, leetcodeSyncTime, codeforcesSyncTime, allSyncTime, isGithubPartial]);
+
+  const hasActiveCooldown = cooldowns.github > 0 || cooldowns.leetcode > 0 || cooldowns.codeforces > 0 || cooldowns.all > 0;
 
   // Handle countdown ticking
   useEffect(() => {
-    const hasActiveCooldown = cooldowns.github > 0 || cooldowns.leetcode > 0 || cooldowns.codeforces > 0 || cooldowns.all > 0;
-
     if (hasActiveCooldown) {
       if (!intervalRef.current) {
         intervalRef.current = setInterval(() => {
@@ -68,11 +75,7 @@ export function usePlatformSync() {
         intervalRef.current = null;
       }
     }
-
-    return () => {
-      // Clean up on unmount or when cooldown existence flips
-    };
-  }, [cooldowns.github > 0, cooldowns.leetcode > 0, cooldowns.codeforces > 0, cooldowns.all > 0]);
+  }, [hasActiveCooldown]);
 
   // Clean up timer on unmount
   useEffect(() => {
@@ -95,16 +98,16 @@ export function usePlatformSync() {
         const secs = match ? parseInt(match[1], 10) : 900;
         setCooldowns(prev => ({ ...prev, [platformKey]: secs }));
       }
-      await refreshProfile();
     } catch (err) {
       if (err.status === 409) {
         setError('Sync operation is already in progress. Please wait a few minutes.');
       } else if (err.status === 429) {
-        setError('Sync temporarily disabled due to repeated failures.');
+        setError(sanitizeSyncMessage(err.message) || 'GitHub API rate limit or temporary throttling is active.');
       } else {
-        setError(err.message || 'Sync failed');
+        setError(sanitizeSyncMessage(err.message) || 'Sync failed');
       }
     } finally {
+      await refreshProfile().catch(() => {});
       setSyncing(null);
     }
   };

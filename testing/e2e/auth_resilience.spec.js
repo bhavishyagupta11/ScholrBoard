@@ -3,18 +3,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loginViaUI, loadTestUsers } from '../helpers/auth.js';
+import { ensureArtifactDirs } from '../helpers/artifactPaths.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const CONV_ID = 'f7d2714d-19e0-480f-94ba-037f43495a5c';
-const BASE_DIR = `C:\\Users\\Sbhav\\.gemini\\antigravity\\brain\\${CONV_ID}`;
-const SCREENSHOT_DIR = path.join(BASE_DIR, 'screenshots');
-const TRACE_DIR = path.join(BASE_DIR, 'traces');
-const LOG_DIR = path.join(BASE_DIR, 'logs');
-
-// Ensure directories exist
-fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
-fs.mkdirSync(TRACE_DIR, { recursive: true });
-fs.mkdirSync(LOG_DIR, { recursive: true });
+const { screenshotsDir: SCREENSHOT_DIR, tracesDir: TRACE_DIR, logsDir: LOG_DIR } = ensureArtifactDirs('auth_resilience');
 
 test.describe('Authentication Resilience & Hardening E2E Tests', () => {
   let users;

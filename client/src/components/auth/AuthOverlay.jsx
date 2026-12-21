@@ -1,14 +1,18 @@
-import { lazy, Suspense, useEffect } from 'react';
-import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom';
+import { useEffect } from 'react';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { X } from 'lucide-react';
+import { LandingPage, prefetchRoleRoutes, prefetchRoutePath } from '../../routes/routeRegistry.js';
+import { RouteOutlet } from '../RouteBoundary.jsx';
+import { scheduleIdlePrefetch } from '../../utils/routeLoader.js';
 
 const roles = ['student', 'faculty', 'admin'];
-const LandingPage = lazy(() => import('../../pages/LandingPage.jsx').then((module) => ({ default: module.LandingPage })));
 
 export function AuthOverlay() {
   const navigate = useNavigate();
   const location = useLocation();
   const activeRole = roles.find((role) => location.pathname.endsWith(`/${role}`)) || 'student';
+
+  useEffect(() => scheduleIdlePrefetch(() => prefetchRoleRoutes('public')), []);
 
   useEffect(() => {
     const previousOverflow = document.body.style.overflow;
@@ -27,13 +31,13 @@ export function AuthOverlay() {
 
   return (
     <div className="auth-overlay-page">
-      <div className="auth-overlay-background" aria-hidden="true" inert="">
-        <Suspense fallback={<div className="min-h-screen" />}>
-          <LandingPage />
-        </Suspense>
-      </div>
+      <div className="auth-overlay-background" aria-hidden="true" inert="" />
 
-      <div className="auth-overlay-backdrop" onMouseDown={() => navigate('/')}>
+      <div
+        className="auth-overlay-backdrop"
+        onMouseDown={() => navigate('/')}
+        onMouseEnter={() => LandingPage.preload?.()}
+      >
         <section
           className="auth-overlay-dialog"
           role="dialog"
@@ -52,6 +56,8 @@ export function AuthOverlay() {
               type="button"
               className="auth-overlay-close"
               onClick={() => navigate('/')}
+              onMouseEnter={() => LandingPage.preload?.()}
+              onFocus={() => LandingPage.preload?.()}
               aria-label="Close authentication"
             >
               <X size={20} />
@@ -63,6 +69,8 @@ export function AuthOverlay() {
               <Link
                 key={role}
                 to={`/login/${role}`}
+                onMouseEnter={() => prefetchRoutePath(`/login/${role}`)}
+                onFocus={() => prefetchRoutePath(`/login/${role}`)}
                 className={`auth-role-tab ${activeRole === role ? 'auth-role-tab-active' : ''}`}
               >
                 {role}
@@ -71,7 +79,17 @@ export function AuthOverlay() {
           </nav>
 
           <div className="auth-overlay-content">
-            <Outlet />
+            <RouteOutlet
+              skeletonLabel="Loading sign in form..."
+              fallback={(
+                <div className="space-y-4 py-4">
+                  <div className="skeleton h-6 w-40 rounded" />
+                  <div className="skeleton h-10 w-full rounded-lg" />
+                  <div className="skeleton h-10 w-full rounded-lg" />
+                  <div className="skeleton h-10 w-full rounded-lg" />
+                </div>
+              )}
+            />
           </div>
         </section>
       </div>

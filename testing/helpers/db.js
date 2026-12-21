@@ -1,37 +1,17 @@
-import dns from 'dns';
-dns.setDefaultResultOrder('ipv4first');
-
 import mongoose from 'mongoose';
-import dotenv from 'dotenv';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-dotenv.config({ path: path.join(__dirname, '../../server/.env') });
+import { validateIntegrationTestDatabaseUri } from '../../server/tests/helpers/testDatabaseGuard.js';
 
 export async function resetDB() {
-  // Hard safety guard 1: Verify NODE_ENV is not production
-  if (process.env.NODE_ENV === 'production') {
-    throw new Error('CRITICAL SAFETY ERROR: Database reset is strictly forbidden in production mode (NODE_ENV=production).');
+  const uri = process.env.MONGODB_URI_TEST;
+  const name = validateIntegrationTestDatabaseUri(uri);
+  if (name !== 'scholrboard_e2e_' + process.env.SCHOLR_TEST_RUN_ID) {
+    throw new Error('Browser reset requires the current disposable E2E database.');
   }
-
-  const dbUri = process.env.MONGODB_URI_TEST;
-  if (!dbUri) {
-    throw new Error('CRITICAL SAFETY ERROR: MONGODB_URI_TEST is not defined in the environment variables.');
+  for (const target of [process.env.E2E_API_URL, process.env.E2E_BASE_URL]) {
+    if (!target || !['127.0.0.1', 'localhost'].includes(new URL(target).hostname)) {
+      throw new Error('Explicit loopback browser and API targets are required.');
+    }
   }
-
-  if (mongoose.connection.readyState === 0) {
-    await mongoose.connect(dbUri);
-  }
-
-  const dbName = mongoose.connection.db.databaseName;
-
-  // Hard safety guard 2: Verify the database name is exactly 'scholrboard_test'
-  if (dbName !== 'scholrboard_test') {
-    await mongoose.disconnect();
-    throw new Error(`CRITICAL SAFETY ERROR: Destructive operations are only allowed on the test database "scholrboard_test". Currently connected to database: "${dbName}". Execution aborted!`);
-  }
-
   const collections = [
     'activities',
     'applications',
@@ -50,14 +30,17 @@ export async function resetDB() {
     'supportticketmessages'
   ];
 
-  console.log('Clearing E2E test database collections...');
-  for (const name of collections) {
-    try {
-      await mongoose.connection.db.collection(name).deleteMany({});
-      console.log(`  - Cleared collection: ${name}`);
-    } catch (e) {
-      console.log(`  - Collection ${name} could not be cleared (may not exist yet)`);
+  // Never reuse a global connection opened by another test or application.
+  const connection = await mongoose.createConnection(uri, { serverSelectionTimeoutMS: 5000 }).asPromise();
+  try {
+    const hello = await connection.db.admin().command({ hello: 1 });
+    if (connection.name !== name || hello.setName !== 'qa_' + process.env.SCHOLR_TEST_RUN_ID) {
+      throw new Error('Connected test replica identity differs from the selected run.');
     }
+    for (const collection of collections) {
+      await connection.db.collection(collection).deleteMany({});
+    }
+  } finally {
+    await connection.close();
   }
-  await mongoose.disconnect();
 }

@@ -414,9 +414,13 @@ export const forgotPassword = async (req, res) => {
  */
 export const resetPassword = async (req, res) => {
   try {
-    const { token, password } = req.body;
+    const rawToken = req.body?.token;
+    const rawPassword = req.body?.password;
 
     console.log('[PASSWORD RESET] Reset password submission received');
+
+    const token = typeof rawToken === 'string' ? rawToken.trim() : '';
+    const password = typeof rawPassword === 'string' ? rawPassword : '';
 
     if (!token || !password) {
       console.warn('[PASSWORD RESET] Reset submission rejected: missing token or password');
@@ -445,7 +449,17 @@ export const resetPassword = async (req, res) => {
     }).select('+password +resetPasswordToken +resetPasswordExpires');
 
     if (!user) {
-      console.warn('[PASSWORD RESET] Reset token invalid, expired, or already consumed.');
+      const isHex64 = /^[0-9a-f]{64}$/i.test(token);
+      let diagnosticReason = isHex64 ? 'not_found' : 'malformed_format';
+      if (isHex64) {
+        const matchedAny = await User.findOne({ resetPasswordToken: hashedToken }).select('resetPasswordExpires isActive role');
+        if (matchedAny) {
+          if (!matchedAny.isActive) diagnosticReason = 'inactive_user';
+          else if (matchedAny.role !== 'student' && matchedAny.role !== 'faculty') diagnosticReason = 'ineligible_role';
+          else if (!matchedAny.resetPasswordExpires || matchedAny.resetPasswordExpires <= new Date()) diagnosticReason = 'expired';
+        }
+      }
+      console.warn(`[PASSWORD RESET] Reset token invalid, expired, or already consumed (reason=${diagnosticReason}, tokenLength=${token.length}, hex64=${isHex64}).`);
       return res.status(400).json({
         success: false,
         message: 'This password reset link is invalid or has expired.',

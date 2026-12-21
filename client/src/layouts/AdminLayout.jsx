@@ -1,12 +1,17 @@
 import { useState, useEffect } from 'react';
-import { NavLink, Outlet, useNavigate } from 'react-router-dom';
+import { NavLink, useNavigate } from 'react-router-dom';
 import { ClipboardList, BarChart3, LogOut, Calendar, Briefcase, Megaphone, Search, Users, LifeBuoy, X } from 'lucide-react';
 import { Topbar } from '../components/Topbar.jsx';
+import { RouteOutlet } from '../components/RouteBoundary.jsx';
+import { prefetchRoleRoutes, prefetchRoutePath } from '../routes/routeRegistry.js';
+import { scheduleIdlePrefetch } from '../utils/routeLoader.js';
 import { useAuth } from '../contexts/AuthContext.jsx';
 
 export function AdminLayout() {
 	const navigate = useNavigate();
 	const { logout } = useAuth();
+
+	useEffect(() => scheduleIdlePrefetch(() => prefetchRoleRoutes('admin')), []);
 	
 	const [isCollapsed, setIsCollapsed] = useState(() => {
 		return localStorage.getItem('sidebar-collapsed') === 'true';
@@ -50,7 +55,7 @@ export function AdminLayout() {
 			{/* Sidebar */}
 			<aside 
 				className={`sidebar-panel flex flex-col p-6 border-r md:h-screen md:sticky md:top-0
-					fixed inset-y-0 left-0 z-50 w-[260px] md:w-auto md:translate-x-0 md:z-20 transition-all duration-300
+					fixed inset-y-0 left-0 z-50 w-[260px] md:w-auto md:translate-x-0 md:z-20 transition-all duration-150
 					${isMobileOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0'}
 					${isCollapsed ? 'md:w-20 md:p-4' : 'md:w-[280px]'}
 				`}
@@ -81,47 +86,47 @@ export function AdminLayout() {
 
 				{/* Nav Links */}
 				<nav onClick={(event) => { if (event.target.closest('a')) setIsMobileOpen(false); }} className="flex flex-col space-y-1.5 overflow-y-auto flex-grow custom-scrollbar">
-					<NavLink to="/admin" end className={navLinkClass} title={isCollapsed ? 'Dashboard' : ''}>
+					<NavLink to="/admin" end onMouseEnter={() => prefetchRoutePath('/admin')} onFocus={() => prefetchRoutePath('/admin')} className={navLinkClass} title={isCollapsed ? 'Dashboard' : ''}>
 						<BarChart3 size={20} className="flex-shrink-0"/>
 						<span className={isCollapsed ? 'md:hidden' : 'inline-block'}>Dashboard</span>
 					</NavLink>
 					
-					<NavLink to="/admin/approvals" className={navLinkClass} title={isCollapsed ? 'Activity Approvals' : ''}>
+					<NavLink to="/admin/approvals" onMouseEnter={() => prefetchRoutePath('/admin/approvals')} onFocus={() => prefetchRoutePath('/admin/approvals')} className={navLinkClass} title={isCollapsed ? 'Activity Approvals' : ''}>
 						<ClipboardList size={20} className="flex-shrink-0"/>
 						<span className={isCollapsed ? 'md:hidden' : 'inline-block'}>Activity Approvals</span>
 					</NavLink>
 
-					<NavLink to="/admin/advisors" className={navLinkClass} title={isCollapsed ? 'Advisor Mappings' : ''}>
+					<NavLink to="/admin/advisors" onMouseEnter={() => prefetchRoutePath('/admin/advisors')} onFocus={() => prefetchRoutePath('/admin/advisors')} className={navLinkClass} title={isCollapsed ? 'Advisor Mappings' : ''}>
 						<Users size={20} className="flex-shrink-0"/>
 						<span className={isCollapsed ? 'md:hidden' : 'inline-block'}>Advisor Mappings</span>
 					</NavLink>
 
-					<NavLink to="/admin/talent-discovery" className={navLinkClass} title={isCollapsed ? 'Talent Discovery' : ''}>
+					<NavLink to="/admin/talent-discovery" onMouseEnter={() => prefetchRoutePath('/admin/talent-discovery')} onFocus={() => prefetchRoutePath('/admin/talent-discovery')} className={navLinkClass} title={isCollapsed ? 'Talent Discovery' : ''}>
 						<Search size={20} className="flex-shrink-0"/>
 						<span className={isCollapsed ? 'md:hidden' : 'inline-block'}>Talent Discovery</span>
 					</NavLink>
 
-					<NavLink to="/admin/announcements" className={navLinkClass} title={isCollapsed ? 'Announcements & ODs' : ''}>
+					<NavLink to="/admin/announcements" onMouseEnter={() => prefetchRoutePath('/admin/announcements')} onFocus={() => prefetchRoutePath('/admin/announcements')} className={navLinkClass} title={isCollapsed ? 'Announcements & ODs' : ''}>
 						<Megaphone size={20} className="flex-shrink-0"/>
 						<span className={isCollapsed ? 'md:hidden' : 'inline-block'}>Announcements & ODs</span>
 					</NavLink>
 					
-					<NavLink to="/admin/analytics" className={navLinkClass} title={isCollapsed ? 'Analytics & Reports' : ''}>
+					<NavLink to="/admin/analytics" onMouseEnter={() => prefetchRoutePath('/admin/analytics')} onFocus={() => prefetchRoutePath('/admin/analytics')} className={navLinkClass} title={isCollapsed ? 'Analytics & Reports' : ''}>
 						<BarChart3 size={20} className="flex-shrink-0"/>
 						<span className={isCollapsed ? 'md:hidden' : 'inline-block'}>Analytics & Reports</span>
 					</NavLink>
 					
-					<NavLink to="/admin/placements" className={navLinkClass} title={isCollapsed ? 'Placements & Jobs' : ''}>
+					<NavLink to="/admin/placements" onMouseEnter={() => prefetchRoutePath('/admin/placements')} onFocus={() => prefetchRoutePath('/admin/placements')} className={navLinkClass} title={isCollapsed ? 'Placements & Jobs' : ''}>
 						<Briefcase size={20} className="flex-shrink-0"/>
 						<span className={isCollapsed ? 'md:hidden' : 'inline-block'}>Placements & Jobs</span>
 					</NavLink>
 					
-					<NavLink to="/admin/events" className={navLinkClass} title={isCollapsed ? 'Events & Activities' : ''}>
+					<NavLink to="/admin/events" onMouseEnter={() => prefetchRoutePath('/admin/events')} onFocus={() => prefetchRoutePath('/admin/events')} className={navLinkClass} title={isCollapsed ? 'Events & Activities' : ''}>
 						<Calendar size={20} className="flex-shrink-0"/>
 						<span className={isCollapsed ? 'md:hidden' : 'inline-block'}>Events & Activities</span>
 					</NavLink>
 
-					<NavLink to="/admin/support" className={navLinkClass} title={isCollapsed ? 'Support Tickets' : ''}>
+					<NavLink to="/admin/support" onMouseEnter={() => prefetchRoutePath('/admin/support')} onFocus={() => prefetchRoutePath('/admin/support')} className={navLinkClass} title={isCollapsed ? 'Support Tickets' : ''}>
 						<LifeBuoy size={20} className="flex-shrink-0"/>
 						<span className={isCollapsed ? 'md:hidden' : 'inline-block'}>Support Tickets</span>
 					</NavLink>
@@ -144,7 +149,7 @@ export function AdminLayout() {
 			<div className="flex flex-col min-h-screen min-w-0">
 				<Topbar onMenuClick={toggleSidebar} />
 				<main className="flex-1 p-6">
-					<Outlet />
+					<RouteOutlet skeletonLabel="Loading admin workspace..." />
 				</main>
 			</div>
 		</div>

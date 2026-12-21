@@ -71,6 +71,8 @@ export function ProfilePage() {
     setForm({
       bio:                       profile?.bio || '',
       phone:                     profile?.phone || '',
+      graduationYear: profile?.graduationYear ?? '',
+      gpaScale: profile?.gpaScale ?? 10,
       gpa:                       profile?.gpa ?? '',
       attendanceOverall:         profile?.attendanceOverall ?? '',
       careerGoal:                profile?.careerGoal || '',
@@ -104,6 +106,8 @@ export function ProfilePage() {
       await updateProfile({
         bio:                       form.bio,
         ...(form.phone?.trim() ? { phone: form.phone.trim() } : { phone: null }),
+        graduationYear: form.graduationYear === '' ? null : Number(form.graduationYear),
+        gpaScale: form.gpaScale === '' || form.gpaScale == null ? 10 : Number(form.gpaScale),
         gpa:                       form.gpa === '' ? null : Number(form.gpa),
         attendanceOverall:         form.attendanceOverall === '' ? null : Number(form.attendanceOverall),
         careerGoal:                form.careerGoal,
@@ -257,37 +261,58 @@ export function ProfilePage() {
         {/* Personal Details */}
         <Section title="Personal Details" icon={<User size={16} />}>
           <div className="grid grid-cols-2 gap-3 text-sm">
-            {[
-              { label: 'Bio', key: 'bio', type: 'textarea', span: 2 },
-              { label: 'Phone', key: 'phone', type: 'text' },
-              { label: 'GPA (out of 10)', key: 'gpa', type: 'number', step: '0.1', min: '0', max: '10' },
-              { label: 'Attendance (%)', key: 'attendanceOverall', type: 'number', min: '0', max: '100' },
-              { label: 'Daily Study Goal (mins)', key: 'learningGoalMinutesPerDay', type: 'number', min: '0' },
-            ].map(({ label, key, type, span, ...inputProps }) => (
-              <div key={key} className={span === 2 ? 'col-span-2' : ''}>
-                <div className="subtle mb-1">{label}</div>
-                {editing ? (
-                  type === 'textarea' ? (
-                    <textarea
-                      className="input-dark w-full resize-none"
-                      rows={3}
-                      value={form[key] ?? ''}
-                      onChange={(e) => setForm((f) => ({ ...f, [key]: e.target.value }))}
-                    />
-                  ) : (
-                    <input
-                      type={type}
-                      className="input-dark w-full"
-                      value={form[key] ?? ''}
-                      onChange={(e) => setForm((f) => ({ ...f, [key]: e.target.value }))}
-                      {...inputProps}
-                    />
-                  )
-                ) : (
-                  <div style={{ color: 'var(--text-primary)' }}>{profile?.[key] ?? <span className="subtle">Not set</span>}</div>
-                )}
-              </div>
-            ))}
+            {(() => {
+              const activeGpaScale = editing
+                ? (Number(form.gpaScale) > 0 ? Number(form.gpaScale) : (profile?.gpaScale ?? 10))
+                : (profile?.gpaScale ?? 10);
+              const verifiedFields = new Set(['graduationYear', 'gpaScale', 'gpa', 'attendanceOverall']);
+              return [
+                { label: 'Bio', key: 'bio', type: 'textarea', span: 2 },
+                { label: 'Phone', key: 'phone', type: 'text' },
+                { label: 'Graduation year', key: 'graduationYear', type: 'number', min: '1900', max: '2200' },
+                { label: 'GPA scale', key: 'gpaScale', type: 'number', min: '0.1', max: '10', step: 'any' },
+                { label: `GPA (out of ${activeGpaScale})`, key: 'gpa', type: 'number', step: 'any', min: '0', max: activeGpaScale },
+                { label: 'Attendance (%)', key: 'attendanceOverall', type: 'number', min: '0', max: '100' },
+                { label: 'Daily Study Goal (mins)', key: 'learningGoalMinutesPerDay', type: 'number', min: '0' },
+              ].map(({ label, key, type, span, ...inputProps }) => {
+                const verRecord = verifiedFields.has(key) ? profile?.academicVerification?.[key] : null;
+                const isFieldVerified = Boolean(verRecord?.verifiedBy && profile?.[key] != null && verRecord.value === profile[key]);
+                return (
+                  <div key={key} className={span === 2 ? 'col-span-2' : ''}>
+                    <div className="subtle mb-1">{label}</div>
+                    {editing ? (
+                      type === 'textarea' ? (
+                        <textarea
+                          className="input-dark w-full resize-none"
+                          rows={3}
+                          value={form[key] ?? ''}
+                          onChange={(e) => setForm((f) => ({ ...f, [key]: e.target.value }))}
+                        />
+                      ) : (
+                        <input
+                          type={type}
+                          className="input-dark w-full"
+                          value={form[key] ?? ''}
+                          onChange={(e) => setForm((f) => ({ ...f, [key]: e.target.value }))}
+                          {...inputProps}
+                        />
+                      )
+                    ) : (
+                      <div className="flex flex-wrap items-center gap-2" style={{ color: 'var(--text-primary)' }}>
+                        <span>{profile?.[key] ?? <span className="subtle">Not set</span>}</span>
+                        {verifiedFields.has(key) && profile?.[key] != null && (
+                          <span className={`text-[10px] px-1.5 py-0.5 rounded font-semibold ${
+                            isFieldVerified ? 'bg-green-500/15 text-green-400' : 'bg-amber-500/15 text-amber-400'
+                          }`}>
+                            {isFieldVerified ? 'Verified' : 'Pending Verification'}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              });
+            })()}
           </div>
         </Section>
 

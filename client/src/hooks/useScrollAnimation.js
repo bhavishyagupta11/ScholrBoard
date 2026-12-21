@@ -1,85 +1,92 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+
+const isElementInViewport = (element) => {
+  if (!element || typeof window === 'undefined') return true;
+  const rect = element.getBoundingClientRect();
+  return rect.top < window.innerHeight * 0.98 && rect.bottom > 0;
+};
 
 // Enhanced scroll animation hook with direction support
 export const useScrollAnimation = (options = {}) => {
-  const elementRef = useRef(null);
+  const nodeRef = useRef(null);
   const observerRef = useRef(null);
+  const [element, setElement] = useState(null);
+
+  const compatRef = useMemo(
+    () => ({
+      get current() {
+        return nodeRef.current;
+      },
+      set current(node) {
+        nodeRef.current = node;
+        setElement(node);
+      },
+    }),
+    []
+  );
 
   const {
-    threshold = 0.1,
-    rootMargin = '0px 0px -50px 0px',
+    threshold = 0.05,
+    rootMargin = '0px',
     direction = 'up',
     delay = 0,
-    duration = 0.8,
+    duration = 0.22,
     triggerOnce = true
   } = options;
 
   useEffect(() => {
-    const element = elementRef.current;
     if (!element) return;
     const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-    // Set initial styles based on direction
-    const setInitialStyles = () => {
-      element.style.opacity = '0';
-      element.style.transition = `opacity ${duration}s ease-out, transform ${duration}s ease-out`;
-      
-      switch (direction) {
-        case 'left':
-          element.style.transform = 'translateX(-50px)';
-          break;
-        case 'right':
-          element.style.transform = 'translateX(50px)';
-          break;
-        case 'up':
-        default:
-          element.style.transform = 'translateY(30px)';
-          break;
-      }
-      
-      if (delay > 0) {
-        element.style.transitionDelay = `${delay}s`;
-      }
-    };
-
-    // Set visible styles
     const setVisibleStyles = () => {
       element.style.opacity = '1';
       element.style.transform = 'translate(0)';
     };
 
-    if (prefersReducedMotion || typeof IntersectionObserver === 'undefined') {
+    const setInitialStyles = () => {
+      element.style.opacity = '0';
+      element.style.transition = `opacity ${duration}s ease-out, transform ${duration}s ease-out`;
+
+      switch (direction) {
+        case 'left':
+          element.style.transform = 'translateX(-16px)';
+          break;
+        case 'right':
+          element.style.transform = 'translateX(16px)';
+          break;
+        case 'up':
+        default:
+          element.style.transform = 'translateY(12px)';
+          break;
+      }
+
+      if (delay > 0) {
+        element.style.transitionDelay = `${Math.min(delay, 0.12)}s`;
+      }
+    };
+
+    if (prefersReducedMotion || typeof IntersectionObserver === 'undefined' || isElementInViewport(element)) {
       setVisibleStyles();
       return;
     }
 
-    // Initialize styles
     setInitialStyles();
-    const revealFallback = window.setTimeout(setVisibleStyles, 1200);
+    const revealFallback = window.setTimeout(setVisibleStyles, 320);
 
-    // Create intersection observer
     observerRef.current = new IntersectionObserver(
       (entries) => {
         entries.forEach((entry) => {
           if (entry.isIntersecting) {
-            requestAnimationFrame(() => {
-              setVisibleStyles();
-            });
-            
+            setVisibleStyles();
             if (triggerOnce) {
               observerRef.current?.unobserve(entry.target);
             }
           } else if (!triggerOnce) {
-            requestAnimationFrame(() => {
-              setInitialStyles();
-            });
+            setInitialStyles();
           }
         });
       },
-      {
-        threshold,
-        rootMargin
-      }
+      { threshold, rootMargin }
     );
 
     observerRef.current.observe(element);
@@ -90,18 +97,31 @@ export const useScrollAnimation = (options = {}) => {
         observerRef.current.disconnect();
       }
     };
-  }, [threshold, rootMargin, direction, delay, duration, triggerOnce]);
+  }, [element, threshold, rootMargin, direction, delay, duration, triggerOnce]);
 
-  return elementRef;
+  return compatRef;
 };
 
 // Enhanced staggered animation hook
-export const useStaggeredAnimation = (itemCount, baseDelay = 0.2) => {
-  const containerRef = useRef(null);
+export const useStaggeredAnimation = (itemCount, baseDelay = 0.08) => {
+  const containerNodeRef = useRef(null);
+  const [container, setContainer] = useState(null);
   const itemRefs = useRef([]);
 
+  const containerRef = useMemo(
+    () => ({
+      get current() {
+        return containerNodeRef.current;
+      },
+      set current(node) {
+        containerNodeRef.current = node;
+        setContainer(node);
+      },
+    }),
+    []
+  );
+
   useEffect(() => {
-    const container = containerRef.current;
     if (!container) return;
     const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -114,18 +134,17 @@ export const useStaggeredAnimation = (itemCount, baseDelay = 0.2) => {
       });
     };
 
-    if (prefersReducedMotion || typeof IntersectionObserver === 'undefined') {
+    if (prefersReducedMotion || typeof IntersectionObserver === 'undefined' || isElementInViewport(container)) {
       revealItems();
       return;
     }
 
-    // Initialize all items as hidden with staggered delays
     itemRefs.current.forEach((item, index) => {
       if (item) {
         item.style.opacity = '0';
-        item.style.transform = 'translateY(30px)';
-        item.style.transition = `opacity 0.8s ease-out, transform 0.8s ease-out`;
-        item.style.transitionDelay = `${baseDelay + (index * 0.2)}s`;
+        item.style.transform = 'translateY(12px)';
+        item.style.transition = 'opacity 0.22s ease-out, transform 0.22s ease-out';
+        item.style.transitionDelay = `${Math.min(baseDelay + index * 0.04, 0.24)}s`;
       }
     });
 
@@ -133,30 +152,22 @@ export const useStaggeredAnimation = (itemCount, baseDelay = 0.2) => {
       (entries) => {
         entries.forEach((entry) => {
           if (entry.isIntersecting) {
-            // Trigger staggered animations
-            itemRefs.current.forEach((item, index) => {
-              if (item) {
-                setTimeout(() => {
-                  item.style.opacity = '1';
-                  item.style.transform = 'translateY(0)';
-                }, index * 200);
-              }
-            });
+            revealItems();
             observer.unobserve(entry.target);
           }
         });
       },
-      { threshold: 0.1, rootMargin: '0px 0px -50px 0px' }
+      { threshold: 0.05, rootMargin: '0px' }
     );
 
     observer.observe(container);
-    const revealFallback = window.setTimeout(revealItems, 1400);
+    const revealFallback = window.setTimeout(revealItems, 350);
 
     return () => {
       window.clearTimeout(revealFallback);
       observer.disconnect();
     };
-  }, [itemCount, baseDelay]);
+  }, [container, itemCount, baseDelay]);
 
   const setItemRef = (index) => (el) => {
     itemRefs.current[index] = el;
@@ -182,23 +193,24 @@ export const useLegacyScrollAnimation = (options = {}) => {
     const element = elementRef.current;
     if (!element) return;
 
-    // Add initial animation class and performance optimizations
     element.classList.add(animationClass, 'gpu-accelerated');
     if (delay > 0) {
-      element.style.animationDelay = `${delay}s`;
+      element.style.animationDelay = `${Math.min(delay, 0.12)}s`;
     }
 
-    // Create intersection observer with performance optimizations
+    if (isElementInViewport(element) || typeof IntersectionObserver === 'undefined') {
+      element.classList.add('animate');
+      return;
+    }
+
     observerRef.current = new IntersectionObserver(
       (entries) => {
         entries.forEach((entry) => {
           if (entry.isIntersecting) {
-            // Use requestAnimationFrame for smooth animations
             requestAnimationFrame(() => {
               entry.target.classList.add('animate');
             });
-            
-            // Remove observer after animation if triggerOnce is true
+
             if (triggerOnce) {
               observerRef.current?.unobserve(entry.target);
             }

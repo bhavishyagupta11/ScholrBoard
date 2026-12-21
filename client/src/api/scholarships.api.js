@@ -11,18 +11,18 @@ export const scholarshipsApi = {
   close: (id) => api.put(`/scholarships/${id}/close`, {}),
 
   /** Student: Fetch open scholarships matching criteria */
-  getMatching: (params = {}) => {
+  getMatching: (params = {}, options = {}) => {
     const query = new URLSearchParams(
       Object.fromEntries(Object.entries(params).filter(([_, v]) => v !== undefined))
     ).toString();
-    return api.get(`/scholarships/matching${query ? '?' + query : ''}`);
+    return api.get(`/scholarships/matching${query ? '?' + query : ''}`, options);
   },
 
   /** Student: Register/Apply for scholarship */
   apply: (scholarshipId, data) => api.post(`/scholarships/${scholarshipId}/apply`, data),
 
   /** Student: Fetch own application history */
-  getMyHistory: () => api.get('/scholarships/my'),
+  getMyHistory: (options = {}) => api.get('/scholarships/my', options),
 
   /** Admin: Get registered applications for a specific scholarship */
   getApplications: (scholarshipId, params = {}) => {

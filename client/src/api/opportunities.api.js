@@ -14,7 +14,7 @@ export const opportunitiesApi = {
   close: (id) => api.put(`/opportunities/${id}/close`, {}),
 
   /** Student: Fetch open opportunities matching candidate eligibility */
-  getMatching: () => api.get('/opportunities/matching'),
+  getMatching: (options = {}) => api.get('/opportunities/matching', options),
 
   /** Admin/Faculty: Fetch all opportunities */
   getAll: (params = {}) => {

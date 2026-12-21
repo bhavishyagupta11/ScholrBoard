@@ -164,6 +164,8 @@ export const getMatchingScholarships = async (req, res) => {
       const plainS = s.toObject();
       plainS.isEligible = evaluation.eligible;
       plainS.ineligibilityReason = evaluation.reason;
+      plainS.eligibilityCode = evaluation.code || null;
+      plainS.pendingVerificationFields = evaluation.pendingVerificationFields || [];
 
       return plainS;
     });
@@ -210,15 +212,18 @@ export const applyToScholarship = async (req, res) => {
       return res.status(400).json({
         success: false,
         message: `Eligibility Check Failed: ${evaluation.reason}`,
+        ...(evaluation.code ? { code: evaluation.code } : {}),
       });
     }
 
     // Capture frozen snapshot
     const eligibilitySnapshot = {
-      cgpa: studentProfile.gpa || 0,
+      cgpa: studentProfile.gpa ?? 0,
+      gpaScale: studentProfile.gpaScale ?? null,
       department: req.user.department || '',
       achievementPoints: studentProfile.achievementPoints || 0,
       annualIncome: Number(annualIncome),
+      policyVersion: 2,
     };
 
     const application = await withTransaction(async (session) => {
@@ -267,7 +272,13 @@ export const getScholarshipApplications = async (req, res) => {
       .populate('studentId', 'name studentId department semester email')
       .sort({ appliedAt: -1 });
 
-    return res.json({ success: true, applications: list });
+    return res.json({
+      success: true,
+      applications: list.map((app) => ({
+        ...(app.toObject ? app.toObject() : app),
+        eligibilityReviewRequired: app.eligibilitySnapshot?.policyVersion !== 2,
+      })),
+    });
   } catch (error) {
     console.error('getScholarshipApplications error:', error);
     return res.status(500).json({ success: false, message: 'Failed to fetch scholarship applications' });
@@ -351,7 +362,13 @@ export const getMyScholarshipHistory = async (req, res) => {
       .populate('scholarshipId', 'title provider amount deadline status')
       .sort({ appliedAt: -1 });
 
-    return res.json({ success: true, applications: list });
+    return res.json({
+      success: true,
+      applications: list.map((app) => ({
+        ...(app.toObject ? app.toObject() : app),
+        eligibilityReviewRequired: app.eligibilitySnapshot?.policyVersion !== 2,
+      })),
+    });
   } catch (error) {
     console.error('getMyScholarshipHistory error:', error);
     return res.status(500).json({ success: false, message: 'Failed to fetch scholarship history' });

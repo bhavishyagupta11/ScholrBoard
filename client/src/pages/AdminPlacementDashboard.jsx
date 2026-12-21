@@ -28,8 +28,8 @@ const formatPackageLpa = (val) => {
 
 const DEFAULT_DRIVE_FORM = {
   driveCode: '', title: '', company: '', location: '', type: 'Full-time', description: '',
-  requirements: '', minCGPA: '6.0', eligibleDepartments: '', minSemester: '5',
-  passingYear: '2026', maxActiveBacklogs: '0', minPlacementReadinessScore: '75',
+  requirements: '', minCGPA: '', eligibleDepartments: '', minSemester: '', gpaThresholds: [],
+  passingYear: '', minAttendance: '', gpaScale: '10', maxActiveBacklogs: '', minPlacementReadinessScore: '',
   salaryPackage: '', deadline: ''
 };
 
@@ -134,13 +134,15 @@ export function AdminPlacementDashboard() {
       type: op.type || 'Full-time',
       description: op.description || '',
       requirements: Array.isArray(op.requirements) ? op.requirements.join(', ') : '',
-      minCGPA: op.eligibility?.minCGPA !== undefined ? String(op.eligibility.minCGPA) : '6.0',
+      minCGPA: op.eligibility?.minCGPA !== undefined ? String(op.eligibility.minCGPA ?? '') : '',
       eligibleDepartments: Array.isArray(op.eligibility?.eligibleDepartments)
         ? op.eligibility.eligibleDepartments.join(', ')
         : '',
-      minSemester: op.eligibility?.minSemester !== undefined ? String(op.eligibility.minSemester) : '5',
-      passingYear: op.eligibility?.passingYear !== undefined ? String(op.eligibility.passingYear) : '2026',
-      maxActiveBacklogs: op.eligibility?.maxActiveBacklogs !== undefined ? String(op.eligibility.maxActiveBacklogs) : '0',
+      minSemester: op.eligibility?.minSemester !== undefined ? String(op.eligibility.minSemester ?? '') : '',
+      passingYear: op.eligibility?.passingYear !== undefined ? String(op.eligibility.passingYear ?? '') : '',
+      gpaThresholds: op.eligibility?.gpaThresholds || [],
+      minAttendance: op.eligibility?.minAttendance ?? '', gpaScale: op.eligibility?.gpaScale ?? 10,
+      maxActiveBacklogs: op.eligibility?.maxActiveBacklogs ?? '',
       minPlacementReadinessScore:
         op.eligibility?.minPlacementReadinessScore !== null && op.eligibility?.minPlacementReadinessScore !== undefined
           ? String(op.eligibility.minPlacementReadinessScore)
@@ -165,11 +167,14 @@ export function AdminPlacementDashboard() {
       requirements: driveForm.requirements.split(',').map(s => s.trim()).filter(Boolean),
       salaryPackage: Number(driveForm.salaryPackage) || 0,
       eligibility: {
-        minCGPA: Number(driveForm.minCGPA) || 0,
+        minCGPA: driveForm.minCGPA === '' ? null : Number(driveForm.minCGPA),
+        gpaThresholds: driveForm.gpaThresholds.map(({scale,minimum}) => ({scale: Number(scale), minimum: Number(minimum)})),
         eligibleDepartments: driveForm.eligibleDepartments.split(',').map(s => s.trim().toUpperCase()).filter(Boolean),
         minSemester: Number(driveForm.minSemester) || 1,
-        passingYear: Number(driveForm.passingYear) || 2026,
-        maxActiveBacklogs: Number(driveForm.maxActiveBacklogs) || 0,
+        passingYear: driveForm.passingYear === '' ? null : Number(driveForm.passingYear),
+        minAttendance: driveForm.minAttendance === '' ? null : Number(driveForm.minAttendance),
+        gpaScale: driveForm.gpaScale === '' || driveForm.gpaScale == null ? 10 : Number(driveForm.gpaScale),
+        maxActiveBacklogs: driveForm.maxActiveBacklogs === '' ? null : Number(driveForm.maxActiveBacklogs),
         minPlacementReadinessScore: driveForm.minPlacementReadinessScore ? Number(driveForm.minPlacementReadinessScore) : null
       }
     };
@@ -592,7 +597,7 @@ export function AdminPlacementDashboard() {
               </h4>
               <div className="grid md:grid-cols-3 gap-4">
                 <div>
-                  <label className="block text-xs subtle mb-1">Minimum CGPA (0.0-10.0)</label>
+                  <label className="block text-xs subtle mb-1">Minimum GPA on the selected scale</label>
                   <input
                     type="number" step="0.1"
                     value={driveForm.minCGPA}
@@ -629,13 +634,98 @@ export function AdminPlacementDashboard() {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs subtle mb-1">Eligible Passing Year</label>
+                  <label className="block text-xs subtle mb-1">Minimum attendance (%)</label>
+                  <input
+                    className="w-full input-dark py-1.5 px-3 text-xs"
+                    type="number"
+                    min="0"
+                    max="100"
+                    value={driveForm.minAttendance}
+                    onChange={e => setDriveForm(prev => ({ ...prev, minAttendance: e.target.value }))}
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs subtle mb-1">GPA threshold scale</label>
+                  <input
+                    className="w-full input-dark py-1.5 px-3 text-xs"
+                    type="number"
+                    min="0.1"
+                    max="10"
+                    step="any"
+                    value={driveForm.gpaScale}
+                    onChange={e => setDriveForm(prev => ({ ...prev, gpaScale: e.target.value }))}
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs subtle mb-1">Eligible Passing Year (optional)</label>
                   <input
                     type="number"
                     value={driveForm.passingYear}
                     onChange={e => setDriveForm(prev => ({ ...prev, passingYear: e.target.value }))}
                     className="w-full input-dark py-1.5 px-3 text-xs"
                   />
+                </div>
+                <div className="md:col-span-2 space-y-2 p-3 rounded-lg border" style={{ borderColor: 'var(--border-color)' }}>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold subtle">Additional GPA Scale Thresholds (optional)</span>
+                    <button
+                      type="button"
+                      className="btn btn-outline text-xs py-1 px-2.5"
+                      onClick={() => setDriveForm(prev => ({ ...prev, gpaThresholds: [...prev.gpaThresholds, { scale: '', minimum: '' }] }))}
+                    >
+                      Add threshold for another GPA scale
+                    </button>
+                  </div>
+                  {driveForm.gpaThresholds.map((threshold, index) => {
+                    const parsedScale = Number(threshold.scale);
+                    const minMax = Number.isFinite(parsedScale) && parsedScale > 0 ? parsedScale : 10;
+                    return (
+                      <div key={index} className="grid grid-cols-1 sm:grid-cols-[1fr_1fr_auto] gap-2 items-end">
+                        <label className="block text-xs subtle">
+                          Additional GPA scale
+                          <input
+                            className="w-full input-dark py-1.5 px-3 text-xs mt-1"
+                            type="number"
+                            required
+                            min={0.1}
+                            max={10}
+                            step="any"
+                            value={threshold.scale}
+                            onChange={e => setDriveForm(prev => ({
+                              ...prev,
+                              gpaThresholds: prev.gpaThresholds.map((t, i) => (i === index ? { ...t, scale: e.target.value } : t)),
+                            }))}
+                          />
+                        </label>
+                        <label className="block text-xs subtle">
+                          Minimum on this scale
+                          <input
+                            className="w-full input-dark py-1.5 px-3 text-xs mt-1"
+                            type="number"
+                            required
+                            min={0}
+                            max={minMax}
+                            step="any"
+                            value={threshold.minimum}
+                            onChange={e => setDriveForm(prev => ({
+                              ...prev,
+                              gpaThresholds: prev.gpaThresholds.map((t, i) => (i === index ? { ...t, minimum: e.target.value } : t)),
+                            }))}
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          className="btn btn-outline text-xs py-1.5 px-2.5 text-red-400"
+                          onClick={() => setDriveForm(prev => ({
+                            ...prev,
+                            gpaThresholds: prev.gpaThresholds.filter((_, i) => i !== index),
+                          }))}
+                        >
+                          Remove threshold
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
                 <div>
                   <label className="block text-xs subtle mb-1">Eligible Depts (Comma-separated)</label>
@@ -752,7 +842,7 @@ export function AdminPlacementDashboard() {
               </h4>
               <div className="grid md:grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-xs subtle mb-1">Minimum CGPA (0.0-10.0)</label>
+                  <label className="block text-xs subtle mb-1">Minimum CGPA (10-point scale)</label>
                   <input
                     type="number" step="0.1"
                     value={scholarshipForm.minCGPA}
@@ -1005,6 +1095,13 @@ export function AdminPlacementDashboard() {
                           app.status === 'Interview Scheduled' ? 'badge-purple' :
                           app.status === 'Interviewed' ? 'badge-orange' : 'badge-yellow'
                         }`}>{app.status}</span>
+                        {app.eligibilityReviewRequired && (
+                          <span className="badge badge-yellow">
+                            {app.eligibilitySnapshot?.policyVersion === 1
+                              ? 'Advisory verification pending review'
+                              : 'Historical eligibility requires review'}
+                          </span>
+                        )}
                         
                         {app.resumeUrl && (
                           <button
@@ -1117,7 +1214,10 @@ export function AdminPlacementDashboard() {
                         </div>
                         <div className="text-[11px] subtle mt-1 flex flex-wrap gap-x-3 gap-y-1">
                           <span>Dept: {app.studentId?.department}</span>
-                          <span>CGPA: {app.eligibilitySnapshot?.cgpa?.toFixed(2)}</span>
+                          <span>
+                            CGPA: {app.eligibilitySnapshot?.cgpa?.toFixed(2)}
+                            {app.eligibilitySnapshot?.gpaScale ? `/${app.eligibilitySnapshot.gpaScale}` : ' (10-pt assumed)'}
+                          </span>
                           <span>Points: {app.eligibilitySnapshot?.achievementPoints} pts</span>
                           <span className="text-green-400 font-semibold">Income: ₹{app.eligibilitySnapshot?.annualIncome?.toLocaleString()}</span>
                           <span>• Applied: {new Date(app.appliedAt).toLocaleDateString()}</span>
@@ -1129,6 +1229,13 @@ export function AdminPlacementDashboard() {
                           app.status === 'Selected' ? 'badge-green' :
                           app.status === 'Rejected' ? 'badge-red' : 'badge-yellow'
                         }`}>{app.status}</span>
+                        {app.eligibilityReviewRequired && (
+                          <span className="badge badge-yellow">
+                            {app.eligibilitySnapshot?.policyVersion === 1
+                              ? 'Advisory verification pending review'
+                              : 'Historical eligibility requires review'}
+                          </span>
+                        )}
                         
                         <div className="flex gap-2">
                           {app.incomeCertificateUrl && (

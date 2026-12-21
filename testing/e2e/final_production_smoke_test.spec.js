@@ -1,17 +1,17 @@
+import { validateIntegrationTestDatabaseUri } from '../../server/tests/helpers/testDatabaseGuard.js';
 import { test, expect } from '@playwright/test';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import mongoose from '../../server/node_modules/mongoose/index.js';
-import dotenv from 'dotenv';
 import { resetDB } from '../helpers/db.js';
 import { loginViaUI, loadTestUsers } from '../helpers/auth.js';
+import { ensureArtifactDirs } from '../helpers/artifactPaths.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-dotenv.config({ path: path.join(__dirname, '../../server/.env') });
 const pdfFixture = path.join(__dirname, '../fixtures/valid-pdf.pdf');
 const resumeFixture = path.join(__dirname, '../fixtures/sample-resume.pdf');
-const SCREENSHOT_DIR = 'C:\\Users\\Sbhav\\.gemini\\antigravity\\brain\\f7d2714d-19e0-480f-94ba-037f43495a5c';
+const { screenshotsDir: SCREENSHOT_DIR } = ensureArtifactDirs('final_production_smoke_test');
 
 test.describe('ScholrBoard Final Production Smoke Test - 20 Steps', () => {
   let dbConnection;
@@ -26,12 +26,13 @@ test.describe('ScholrBoard Final Production Smoke Test - 20 Steps', () => {
       throw new Error('CRITICAL SAFETY ERROR: MONGODB_URI_TEST is not defined in environment variables.');
     }
     if (mongoose.connection.readyState === 0) {
+      validateIntegrationTestDatabaseUri(dbUri);
       dbConnection = await mongoose.connect(dbUri);
     }
     const dbName = mongoose.connection.db.databaseName;
-    if (dbName !== 'scholrboard_test') {
+    if (dbName !== validateIntegrationTestDatabaseUri(process.env.MONGODB_URI_TEST)) {
       await mongoose.disconnect();
-      throw new Error(`CRITICAL SAFETY ERROR: E2E testing is only allowed on the test database "scholrboard_test". Currently connected to: "${dbName}". Execution aborted!`);
+      throw new Error(`CRITICAL SAFETY ERROR: E2E testing is only allowed on the test selected disposable database. Currently connected to: "${dbName}". Execution aborted!`);
     }
     User = (await import('../../server/models/User.js')).default;
     Event = (await import('../../server/models/Event.js')).default;
@@ -74,7 +75,8 @@ test.describe('ScholrBoard Final Production Smoke Test - 20 Steps', () => {
     await page.locator('input[name="password"]').fill(studentPass);
     await page.locator('input[name="confirmPassword"]').fill(studentPass);
     await page.locator('input[name="studentId"]').fill(studentIdStr);
-    await page.locator('select[name="department"]').selectOption('CSE');
+    await page.locator('[data-name="department"]').click();
+    await page.getByRole('option', { name: /CSE/i }).click();
     await page.locator('input[name="semester"]').fill('5');
     await page.getByRole('button', { name: 'Sign up as Student' }).click();
     await page.waitForURL((url) => url.pathname === '/student/dashboard', { timeout: 15_000 });
@@ -109,7 +111,7 @@ test.describe('ScholrBoard Final Production Smoke Test - 20 Steps', () => {
     await page.locator('input[name="title"]').fill(eventTitle);
     await page.locator('select[name="category"]').selectOption('Hackathon');
     await page.locator('input[name="venue"]').fill('Seminar Hall C');
-    await page.locator('input[name="startDate"]').fill('2026-07-01');
+    await page.locator('input[name="startDate"]').fill(new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10));
     await page.locator('input[name="targetDepartments"]').fill('CSE');
     await page.locator('input[id="requiresRegistration"]').check();
     await page.locator('input[id="isPublished"]').check();
@@ -158,7 +160,7 @@ test.describe('ScholrBoard Final Production Smoke Test - 20 Steps', () => {
     await page.getByTestId('drive-salary').fill('900000');
     await page.getByTestId('drive-deadline').fill('2026-12-31T23:59');
     await page.locator('input[name="eligibleDepartments"]').fill('CSE');
-    await page.locator('input[name="minPlacementReadinessScore"]').fill('75');
+    await page.locator('input[name="minPlacementReadinessScore"]').fill('25');
     await page.getByRole('button', { name: 'Compose Drive Draft' }).click();
     await expect(page.getByTestId('placement-success-alert')).toBeVisible({ timeout: 15_000 });
 
@@ -190,11 +192,19 @@ test.describe('ScholrBoard Final Production Smoke Test - 20 Steps', () => {
     // Close notifications panel by clicking bell again
     await bell.click();
 
+    // Upload a real PDF resume first so placement application attaches a valid previewable PDF
+    await page.goto('/student/resume');
+    await page.waitForSelector('input[type="file"]', { state: 'attached', timeout: 10_000 });
+    await page.locator('input[type="file"]').first().setInputFiles(resumeFixture);
+    await page.getByRole('button', { name: 'Analyze Resume with AI' }).click();
+    await expect(page.getByText(/uploaded successfully/i)).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByRole('heading', { name: 'Strengths', exact: true })).toBeVisible({ timeout: 60_000 });
+
     // Navigate to placement page
     await page.goto('/student/placements');
     await page.waitForSelector(`text=${companyName}`, { timeout: 10_000 });
     await page.getByRole('button', { name: 'Apply Now' }).first().click();
-    await page.getByTestId('apply-resume-url').fill('https://example.com/smoke-resume.pdf');
+    await expect(page.getByTestId('apply-resume-url')).not.toHaveValue('', { timeout: 10_000 });
     await page.getByTestId('placement-apply').click();
     await expect(page.getByText(/Applied successfully/i)).toBeVisible({ timeout: 15_000 });
     await page.screenshot({ path: path.join(SCREENSHOT_DIR, 'step4_student_applied.png') });
@@ -222,7 +232,7 @@ test.describe('ScholrBoard Final Production Smoke Test - 20 Steps', () => {
 
     console.log('--- Step 6: Admin schedules interview ---');
     await page.getByRole('button', { name: 'Schedule Interview' }).first().click();
-    await page.locator('input[type="datetime-local"]').fill('2026-07-05T10:00');
+    await page.locator('input[type="datetime-local"]').fill(new Date(Date.now() + 21 * 86400000).toISOString().slice(0, 16));
     await page.locator('input[placeholder*="Seminar Hall B"]').fill('Seminar Hall C');
     await page.locator('textarea[placeholder*="What should the candidate bring"]').fill('Bring project reports');
     await page.locator('button[type="submit"]:has-text("Schedule Interview")').click();
@@ -292,8 +302,9 @@ test.describe('ScholrBoard Final Production Smoke Test - 20 Steps', () => {
     await page.goto('/student/upload');
     const actTitle = `Smoke Activity ${unique}`;
     await page.locator('input[name="title"]').fill(actTitle);
-    await page.locator('input[name="activityDate"]').fill('2026-06-01');
-    await page.locator('select[name="category"]').selectOption('Workshops');
+    await page.locator('input[name="activityDate"]').fill(new Date(Date.now() - 86400000).toISOString().slice(0, 10));
+    await page.locator('[data-name="category"]').click();
+    await page.getByRole('option', { name: 'Workshops' }).click();
     await page.locator('textarea[name="description"]').fill('Smoke test activity description.');
     const proofInput = page.locator('input[type="file"]').first();
     await proofInput.setInputFiles(resumeFixture);
@@ -397,8 +408,8 @@ test.describe('ScholrBoard Final Production Smoke Test - 20 Steps', () => {
     await page.screenshot({ path: path.join(SCREENSHOT_DIR, 'step16_resume_uploading.png') });
 
     console.log('--- Step 17: Resume Intelligence completes successfully ---');
-    await expect(page.getByText(/ATS Score/i)).toBeVisible({ timeout: 60_000 });
-    await expect(page.getByRole('heading', { name: 'Strengths', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Strengths', exact: true })).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByText('ATS Score', { exact: true })).toBeVisible({ timeout: 10_000 });
     await page.screenshot({ path: path.join(SCREENSHOT_DIR, 'step17_resume_scorecard.png') });
 
     await logDbEvidence(17, 'Resume Analysis Document', () => ResumeAnalysis.findOne({ userId: studentUser._id }));

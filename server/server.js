@@ -96,6 +96,8 @@ import developerSyncRoutes from './routes/developerSync.js';
 import supportRoutes       from './routes/support.js';
 import ticketRoutes        from './routes/tickets.js';
 import trackRoutes         from './routes/tracks.js';
+import documentRoutes from './routes/documents.js';
+import { processDueDeletions } from './services/documentDeletion.js';
 import publicRoutes        from './routes/public.js';
 import {
   startAgingSweepScheduler,
@@ -232,6 +234,9 @@ app.use('/api/developer',     developerSyncRoutes);
 app.use('/api/support',       supportRoutes);
 app.use('/api/tickets',       ticketRoutes);
 app.use('/api/tracks',        trackRoutes);
+app.use('/api/documents', documentRoutes);
+const deletionTimer = setInterval(() => processDueDeletions().catch(() => console.error('Document cleanup queue unavailable')), 60000);
+deletionTimer.unref();
 app.use('/api/public',        publicRoutes);
 
 logStartup('ROUTES_READY');

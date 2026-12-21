@@ -11,7 +11,10 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { v2 as cloudinary } from 'cloudinary';
 import { documentBufferCache } from './documentBufferCache.js';
-import { generateSignedCloudinaryUrl } from './cloudinaryHelper.js';
+import {
+  generateSignedCloudinaryUrl,
+  isForeignEnvironmentDocumentUrl,
+} from './cloudinaryHelper.js';
 
 const DEFAULT_MAX_BYTES = 10 * 1024 * 1024; // 10 MB
 const DEFAULT_TIMEOUT_MS = 15000;
@@ -76,6 +79,10 @@ export const parseAndValidateDocumentSource = (rawUrl) => {
     const allowedClouds = ['demo', 'test-cloud', expectedCloud].filter(Boolean);
     if (expectedCloud && expectedCloud !== 'your_cloud_name' && !allowedClouds.includes(urlCloudName)) {
       return { valid: false, reason: 'Invalid document URL source' };
+    }
+
+    if (isForeignEnvironmentDocumentUrl(decodeURIComponent(parsedUrl.pathname))) {
+      return { valid: false, reason: 'Cross-environment document URL is not permitted' };
     }
 
     return { valid: true, isCloudinary: true, cleanLocalPath: null };

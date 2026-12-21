@@ -965,6 +965,7 @@ export function calculateDeveloperScore(profile, options = {}) {
     cpWeight: cpDim.effectiveWeight,
     breadthScore: breadthDim.score,
     breadthWeight: breadthDim.effectiveWeight,
+    githubWeight: Number(((engDim.effectiveWeight || 0) + (repoDim.effectiveWeight || 0) + (breadthDim.effectiveWeight || 0)).toFixed(4)),
     totalEffectiveWeight: Number(totalEffectiveWeight.toFixed(4)),
   };
 
@@ -1153,8 +1154,18 @@ export const recalculateAndSaveScore = async (profileId, reason, options = {}) =
     const { score, coverage, confidence, freshness, dimensions, breakdown, snapshotHash, configSnapshotHash, evidenceFingerprint, evidenceCount } = scoringResult;
 
     // Update Profile base score fields
+    const activeGithubDimensions = [
+      { score: breakdown.engActivityScore, weight: breakdown.engActivityWeight || 0 },
+      { score: breakdown.repoQualityScore, weight: breakdown.repoQualityWeight || 0 },
+      { score: breakdown.breadthScore, weight: breakdown.breadthWeight || 0 },
+    ].filter((d) => d.score !== null && d.score !== undefined && d.weight > 0);
+    const activeGithubWeight = activeGithubDimensions.reduce((sum, d) => sum + d.weight, 0);
+    const computedGithubScore = activeGithubWeight > 0
+      ? Math.round(activeGithubDimensions.reduce((sum, d) => sum + (d.score * d.weight), 0) / activeGithubWeight)
+      : 0;
+
     profile.developerScore = score;
-    profile.githubScore = breakdown.engActivityScore ?? breakdown.repoQualityScore ?? 0;
+    profile.githubScore = computedGithubScore;
     profile.dsaScore = breakdown.dsaScore ?? 0;
     profile.cpScore = breakdown.cpScore ?? 0;
     profile.scoreBreakdown = breakdown;
@@ -1194,6 +1205,9 @@ export const recalculateAndSaveScore = async (profileId, reason, options = {}) =
       scoreType: 'developer',
       result: {
         score,
+        githubScore: computedGithubScore,
+        dsaScore: breakdown.dsaScore ?? 0,
+        cpScore: breakdown.cpScore ?? 0,
         coverage,
         confidence,
         freshness,

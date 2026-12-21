@@ -12,6 +12,7 @@ export default function CustomSelect({
   required = false,
   error = false,
   id,
+  'aria-label': ariaLabel,
 }) {
   const [isOpen, setIsOpen] = useState(false);
   const [highlightedIndex, setHighlightedIndex] = useState(-1);
@@ -128,7 +129,9 @@ export default function CustomSelect({
       {/* Trigger Control */}
       <div
         id={selectId}
+        data-name={name}
         role="combobox"
+        aria-label={ariaLabel}
         tabIndex={disabled ? -1 : 0}
         aria-expanded={isOpen}
         aria-haspopup="listbox"

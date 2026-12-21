@@ -21,7 +21,7 @@ export const acquireSyncLock = async (userId) => {
     {
       userId,
       $or: [
-        { 'codingStats.isSyncing': false },
+        { 'codingStats.isSyncing': { $ne: true } },
         { 'codingStats.isSyncing': true, 'codingStats.syncStartedAt': { $lt: expiryTime } },
       ],
     },

@@ -1,15 +1,14 @@
+import { validateIntegrationTestDatabaseUri } from '../../server/tests/helpers/testDatabaseGuard.js';
 process.env.NODE_ENV = 'test';
 import dns from 'dns';
 dns.setDefaultResultOrder('ipv4first');
 
-import dotenv from 'dotenv';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import jwt from 'jsonwebtoken';
 import { resetDB } from '../helpers/db.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-dotenv.config({ path: path.join(__dirname, '../../server/.env') });
 
 const API_URL = process.env.E2E_API_URL || 'http://localhost:5000/api';
 const DEPT = process.env.E2E_TEST_DEPT || 'CSE-E2E';
@@ -47,6 +46,7 @@ const USERS = {
 };
 
 async function upsertUser(userData) {
+  await import('../../server/models/Track.js');
   const { default: User } = await import('../../server/models/User.js');
   const { default: Profile } = await import('../../server/models/Profile.js');
 
@@ -113,7 +113,7 @@ function generateToken(user) {
 
 async function main() {
   if (!process.env.MONGODB_URI_TEST || !process.env.JWT_SECRET) {
-    throw new Error('MONGODB_URI_TEST and JWT_SECRET must be set in server/.env');
+    throw new Error('MONGODB_URI_TEST and JWT_SECRET must be supplied by the disposable test runner');
   }
 
   // Clean dynamic collections before seeding
@@ -122,13 +122,14 @@ async function main() {
   // Import mongoose from server so model imports share the same singleton
   const { default: mongoose } = await import('../../server/node_modules/mongoose/index.js');
   if (mongoose.connection.readyState === 0) {
+    validateIntegrationTestDatabaseUri(process.env.MONGODB_URI_TEST);
     await mongoose.connect(process.env.MONGODB_URI_TEST, { serverSelectionTimeoutMS: 60000, connectTimeoutMS: 60000 });
   }
 
   const dbName = mongoose.connection.db.databaseName;
-  if (dbName !== 'scholrboard_test') {
+  if (dbName !== validateIntegrationTestDatabaseUri(process.env.MONGODB_URI_TEST)) {
     await mongoose.disconnect();
-    throw new Error(`CRITICAL SAFETY ERROR: Seeding test users is only allowed on the test database "scholrboard_test". Connected to: "${dbName}". Aborted!`);
+    throw new Error(`CRITICAL SAFETY ERROR: Seeding test users is only allowed on the test selected disposable database. Connected to: "${dbName}". Aborted!`);
   }
   console.log('MongoDB connected.');
 
@@ -142,6 +143,12 @@ async function main() {
     { $set: { advisorId: faculty._id } }
   );
 
+  // Only the disposable cohort has attested fixture values.
+  const values = { graduationYear: 2026, gpa: 8.5, gpaScale: 10, attendanceOverall: 88 };
+  await mongoose.model('Profile').updateOne({ userId: student._id }, { $set: {
+    ...values, academicVerification: Object.fromEntries(Object.entries(values).map(([field, value]) =>
+      [field, { value, verifiedBy: faculty._id, verifiedAt: new Date() }])),
+  } });
   const tokens = {
     student: generateToken(student),
     faculty: generateToken(faculty),

@@ -8,6 +8,46 @@
  */
 
 import { v2 as defaultCloudinary } from 'cloudinary';
+import { getCloudinaryFolderRoot } from './cloudinaryFolder.js';
+
+export { getCloudinaryFolderRoot };
+
+const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * Extracts a 24-hex document owner ID from a Cloudinary or local upload URL
+ * scoped to the active upload folder prefix.
+ */
+export function extractDocumentOwnerId(url) {
+  if (typeof url !== 'string' || !url) return null;
+  const escapedRoot = escapeRegExp(getCloudinaryFolderRoot());
+  const pattern = new RegExp(`(?:${escapedRoot}|uploads)\\/(?:resumes|certificates|activity-proofs)\\/([a-f0-9]{24})`, 'i');
+  const match = url.match(pattern);
+  return match ? match[1] : null;
+}
+
+/**
+ * Returns true when a document URL references a different ScholrBoard
+ * Cloudinary folder root (e.g. 'scholrmind' while 'scholrmind-staging' is active).
+ */
+export function isForeignEnvironmentDocumentUrl(url) {
+  if (typeof url !== 'string' || !url) return false;
+  const activeRoot = getCloudinaryFolderRoot();
+  const match = url.match(/\/(scholrmind(?:[-_][a-zA-Z0-9_-]+)?)\/(?:resumes|certificates|activity-proofs|avatars)(?:\/|$)/i);
+  return Boolean(match && match[1].toLowerCase() !== activeRoot.toLowerCase());
+}
+
+/**
+ * Matches a Cloudinary pathname under the active upload folder prefix and
+ * returns the matched folder-relative public ID candidate.
+ */
+export function matchCloudinaryDocumentPath(pathname) {
+  if (typeof pathname !== 'string' || !pathname) return null;
+  const escapedRoot = escapeRegExp(getCloudinaryFolderRoot());
+  const pattern = new RegExp(`\\/((?:${escapedRoot})\\/(?:resumes|certificates)\\/[^?#]+)`);
+  const match = pathname.match(pattern);
+  return match ? match[1] : null;
+}
 
 /**
  * Parses a canonical Cloudinary asset URL and generates an authorized, time-limited signed download URL.

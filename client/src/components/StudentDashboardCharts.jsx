@@ -27,8 +27,9 @@ export function AcademicActivityChart({ activities }) {
     // Fallback to approval status breakdown if real status counts exist
     const statusItems = [];
     if (activities.Approved > 0) statusItems.push({ name: 'Approved Activities', value: activities.Approved });
-    if (activities.Pending > 0)  statusItems.push({ name: 'Pending Review',     value: activities.Pending });
-    if (activities.Rejected > 0) statusItems.push({ name: 'Needs Revision',     value: activities.Rejected });
+    if (activities.Pending > 0) statusItems.push({ name: 'Pending Review', value: activities.Pending });
+    if ((activities['Needs Revision'] || 0) > 0) statusItems.push({ name: 'Needs Revision', value: activities['Needs Revision'] });
+    if (activities.Rejected > 0) statusItems.push({ name: 'Rejected', value: activities.Rejected });
 
     return statusItems;
   }, [activities]);

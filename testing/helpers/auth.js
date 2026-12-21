@@ -20,10 +20,11 @@ export async function injectAuth(page, role) {
 export async function loginViaUI(page, role) {
   const data = loadTestUsers();
   const user = data.users[role];
-  await page.goto(`/login/${role}`);
-  await page.locator(`#${role}-login-email`).fill(user.email);
-  await page.locator(`#${role}-login-password`).fill(data.password);
+  const loginPortal = role === 'coordinator' ? 'faculty' : role;
+  await page.goto(`/login/${loginPortal}`);
+  await page.locator(`#${loginPortal}-login-email`).fill(user.email);
+  await page.locator(`#${loginPortal}-login-password`).fill(data.password);
   await page.getByRole('button', { name: 'Sign in' }).click();
-  const expectedPath = role === 'student' ? '/student/dashboard' : `/${role}`;
+  const expectedPath = role === 'student' ? '/student/dashboard' : role === 'coordinator' ? '/faculty' : `/${role}`;
   await page.waitForURL((url) => url.pathname === expectedPath || url.pathname === `${expectedPath}/dashboard`, { timeout: 15_000 });
 }

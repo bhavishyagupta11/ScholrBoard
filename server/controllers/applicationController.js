@@ -1,3 +1,4 @@
+import { lockDocumentReference } from '../services/documentAssets.js';
 import Application from '../models/Application.js';
 import Opportunity from '../models/Opportunity.js';
 import Profile from '../models/Profile.js';
@@ -60,13 +61,18 @@ export const applyToOpportunity = async (req, res) => {
     if (!evaluation.eligible) {
       return res.status(400).json({
         success: false,
+        code: evaluation.code || 'INELIGIBLE',
         message: `Eligibility Check Failed: ${evaluation.reason}`,
       });
     }
 
-    // Freeze snapshot data
+    // Freeze snapshot data (flag advisory rollout mode for admin verification review)
     const eligibilitySnapshot = {
-      cgpa: studentProfile.gpa || 0,
+      policyVersion: evaluation.advisoryVerificationPending ? 1 : 2,
+      gpaScale: studentProfile.gpaScale,
+      graduationYear: studentProfile.graduationYear,
+      attendance: studentProfile.attendanceOverall,
+      cgpa: studentProfile.gpa ?? null,
       semester: req.user.semester || 1,
       department: req.user.department || '',
       activeBacklogs: studentProfile.backlogs || 0,
@@ -76,7 +82,9 @@ export const applyToOpportunity = async (req, res) => {
     };
 
     const application = await withTransaction(async (session) => {
+      const resumeAssetId = await lockDocumentReference(resumeUrl.trim(), session, req.user._id);
       const [created] = await Application.create([{
+        resumeAssetId,
         opportunityId: id,
         studentId: req.user._id,
         status: 'Applied',
@@ -102,6 +110,8 @@ export const applyToOpportunity = async (req, res) => {
       application,
     });
   } catch (error) {
+    if (error.statusCode) return res.status(error.statusCode).json({ success: false, message: error.message });
+    if (error.code === 11000) return res.status(409).json({ success: false, message: 'Already applied' });
     console.error('applyToOpportunity error:', error);
     return res.status(500).json({ success: false, message: 'Failed to submit application' });
   }
@@ -168,7 +178,7 @@ export const getOpportunityApplications = async (req, res) => {
       .populate('studentId', 'name studentId department semester email')
       .sort({ appliedAt: -1 });
 
-    return res.json({ success: true, applications: list });
+    return res.json({ success: true, applications: list.map(application => ({ ...application.toObject(), eligibilityReviewRequired: application.eligibilitySnapshot?.policyVersion !== 2 })) });
   } catch (error) {
     console.error('getOpportunityApplications error:', error);
     return res.status(500).json({ success: false, message: 'Failed to fetch applicants' });
@@ -343,7 +353,7 @@ export const getMyApplications = async (req, res) => {
       .populate('opportunityId', 'company title driveCode salaryPackage deadline status')
       .sort({ appliedAt: -1 });
 
-    return res.json({ success: true, applications: list });
+    return res.json({ success: true, applications: list.map(application => ({ ...application.toObject(), eligibilityReviewRequired: application.eligibilitySnapshot?.policyVersion !== 2 })) });
   } catch (error) {
     console.error('getMyApplications error:', error);
     return res.status(500).json({ success: false, message: 'Failed to fetch application history' });

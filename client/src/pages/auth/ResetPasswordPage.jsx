@@ -6,7 +6,8 @@ import authApi from '../../api/auth.api.js';
 export function ResetPasswordPage() {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
-  const token = searchParams.get('token');
+  const rawToken = searchParams.get('token');
+  const token = typeof rawToken === 'string' ? rawToken.trim() : '';
 
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
